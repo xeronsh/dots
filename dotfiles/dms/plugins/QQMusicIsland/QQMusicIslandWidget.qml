@@ -725,7 +725,8 @@ PluginComponent {
 
     readonly property int tickerVisibleCount: {
         if (!tickerBarVisible || tickerSymbols.length === 0) return 0
-        return Math.min(2, tickerSymbols.length)
+        const maxVisible = musicBarVisible ? 4 : 5
+        return Math.min(maxVisible, tickerSymbols.length)
     }
 
     readonly property var barTickerPairs: {
@@ -1762,10 +1763,14 @@ PluginComponent {
 
             readonly property int clockSlotW: root.showClock ? 108 : 0
             readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 222 : 200) : 0
-            // Compact fixed width for 1 or 2 coins so prices never truncate and gap stays tight (10px)
-            readonly property int tickerSlotW: showTickerSlot
-                ? (root.barTickerPairs.length >= 2 ? 204 : 100)
-                : 0
+            // Auto-fit width for 1..5 coins (quantized to 16px steps to avoid horizontal jitter on price ticks)
+            readonly property int maxTickerW: showMusicSlot ? 420 : 520
+            readonly property int tickerSlotW: {
+                if (!showTickerSlot) return 0
+                const measured = Math.ceil(tickerRow.implicitWidth) + 6
+                const quantized = Math.ceil(measured / 16) * 16
+                return Math.min(maxTickerW, Math.max(88, quantized))
+            }
             readonly property int sepLeftW: (showMusicSlot && (root.showClock || showTickerSlot)) ? 12 : 0
             readonly property int sepRightW: (root.showClock && showTickerSlot) ? 12 : 0
             readonly property int fallbackW: anyActive ? 0 : 40
@@ -1966,14 +1971,24 @@ PluginComponent {
                     }
                 }
 
-                // ALWAYS-ON MINIMAL WS TICKER (Tight 10px coin gap inside fixed-width box, visible even while music plays!)
+                // ALWAYS-ON MINIMAL WS TICKER (Auto-fits 1..4/5 coins with tight 10px spacing; wheel scrolls if >maxVisible)
                 Item {
                     visible: pillFrame.showTickerSlot
                     width: visible ? pillFrame.tickerSlotW : 0
                     height: 22
                     clip: true
 
+                    WheelHandler {
+                        enabled: root.tickerSymbols.length > root.tickerVisibleCount
+                        onWheel: event => {
+                            const delta = event.angleDelta.y > 0 ? -1 : 1
+                            const len = Math.max(1, root.tickerSymbols.length)
+                            root.tickerCycleIdx = (root.tickerCycleIdx + delta + len) % len
+                        }
+                    }
+
                     Row {
+                        id: tickerRow
                         anchors.centerIn: parent
                         spacing: 10
 
