@@ -41,6 +41,70 @@ let emitPending = false;
 let livePrices = {};
 const fileCache = new Map();
 
+// Synthesize two crisp, warm glassy notification chimes once into RAM ($XDG_RUNTIME_DIR) — zero SSD writes, zero repo blobs!
+function writeWavFile(filePath, notes, durationSec, gain = 0.28) {
+  const sr = 44100;
+  const totalSamples = Math.floor(sr * durationSec);
+  const dataBytes = totalSamples * 2;
+  const buf = Buffer.alloc(44 + dataBytes);
+  buf.write("RIFF", 0);
+  buf.writeUInt32LE(36 + dataBytes, 4);
+  buf.write("WAVE", 8);
+  buf.write("fmt ", 12);
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(sr, 24);
+  buf.writeUInt32LE(sr * 2, 28);
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
+  buf.write("data", 36);
+  buf.writeUInt32LE(dataBytes, 40);
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sr;
+    let sample = 0;
+    for (const n of notes) {
+      const dt = t - n.start;
+      if (dt < 0 || dt > n.len) continue;
+      const attack = Math.min(1, dt / 0.008);
+      const decay = Math.exp(-dt * n.decay);
+      const env = attack * decay;
+      const s1 = Math.sin(2 * Math.PI * n.freq * dt);
+      const s2 = 0.28 * Math.sin(2 * Math.PI * n.freq * 2.0 * dt);
+      const s3 = 0.08 * Math.sin(2 * Math.PI * n.freq * 3.0 * dt);
+      sample += (s1 + s2 + s3) * env * (n.amp || 1.0);
+    }
+    const clamped = Math.max(-0.98, Math.min(0.98, sample * gain));
+    buf.writeInt16LE(Math.round(clamped * 32767), 44 + i * 2);
+  }
+  fs.writeFileSync(filePath, buf);
+}
+
+function ensureIslandSounds() {
+  try {
+    const dir = process.env.XDG_RUNTIME_DIR || os.tmpdir();
+    const notifyPath = path.join(dir, "island-notify.wav");
+    const alertPath = path.join(dir, "island-alert.wav");
+    if (!fs.existsSync(notifyPath)) {
+      // Gentle Apple-like two-note glassy chime (E5 -> B5)
+      writeWavFile(notifyPath, [
+        { start: 0.0, len: 0.20, freq: 659.25, decay: 14, amp: 0.9 },
+        { start: 0.075, len: 0.26, freq: 987.77, decay: 11, amp: 1.0 },
+      ], 0.36, 0.30);
+    }
+    if (!fs.existsSync(alertPath)) {
+      // Crisp urgent double-chime for critical / market impulse alerts (G5 -> C6 -> E6)
+      writeWavFile(alertPath, [
+        { start: 0.0, len: 0.16, freq: 783.99, decay: 15, amp: 0.9 },
+        { start: 0.085, len: 0.18, freq: 1046.50, decay: 13, amp: 1.0 },
+        { start: 0.175, len: 0.26, freq: 1318.51, decay: 10, amp: 0.95 },
+      ], 0.45, 0.34);
+    }
+  } catch (_) {}
+}
+ensureIslandSounds();
+
 function emit(obj) {
   try {
     process.stdout.write(JSON.stringify(obj) + "\n");

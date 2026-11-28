@@ -54,6 +54,19 @@
   hardware.graphics.enable = true;
   services.fstrim.enable = true;
 
+  # ---------- 24x7 硬件保护：日志限额 / OOM 防卡死 ----------
+  services.journald.extraConfig = ''
+    SystemMaxUse=200M
+    RuntimeMaxUse=100M
+    MaxRetentionSec=14day
+  '';
+
+  services.earlyoom = {
+    enable = true;
+    freeMemThreshold = 5;
+    freeSwapThreshold = 10;
+  };
+
   # ---------- 内核深度加固 ----------
   security.protectKernelImage = true;
   boot.kernel.sysctl."net.core.bpf_jit_harden" = 2;

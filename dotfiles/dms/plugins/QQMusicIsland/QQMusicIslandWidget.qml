@@ -50,6 +50,34 @@ PluginComponent {
     readonly property bool showVisualizer: settingBool("showVisualizer", true)
     readonly property bool kairosAlertNotify: settingBool("kairosAlertNotify", true)
     readonly property bool islandNotifications: settingBool("islandNotifications", true)
+    readonly property bool islandSound: settingBool("islandSound", true)
+
+    readonly property bool screenIsOffOrLocked: (typeof IdleService !== "undefined")
+        && (Boolean(IdleService.monitorsOff) || Boolean(IdleService.isShellLocked))
+
+    onScreenIsOffOrLockedChanged: syncAudioMuteForScreenState()
+
+    function syncAudioMuteForScreenState() {
+        if (typeof AudioService !== "undefined" && AudioService.notificationsAudioMuted !== undefined) {
+            AudioService.notificationsAudioMuted = root.screenIsOffOrLocked
+        }
+    }
+
+    function playIslandSound(kind, suppressSound) {
+        if (!root.islandSound || suppressSound) return
+        if (root.screenIsOffOrLocked) return
+        if (typeof SessionData !== "undefined" && SessionData.doNotDisturb) return
+        const rdir = Quickshell.env("XDG_RUNTIME_DIR") || "/tmp"
+        const isUrgent = (kind === "up" || kind === "down")
+        const wavPath = rdir + (isUrgent ? "/island-alert.wav" : "/island-notify.wav")
+        // Hardware-level double-guard: verify backlight bl_power == 0 && actual_brightness > 0 before playing via PipeWire
+        const cmd = "for b in /sys/class/backlight/*; do "
+            + "[ -r \"$b/bl_power\" ] && [ \"$(cat \"$b/bl_power\" 2>/dev/null)\" != \"0\" ] && exit 0; "
+            + "[ -r \"$b/actual_brightness\" ] && [ \"$(cat \"$b/actual_brightness\" 2>/dev/null)\" = \"0\" ] && exit 0; "
+            + "done; "
+            + "[ -r \"$1\" ] && exec pw-play --volume 0.72 \"$1\""
+        Quickshell.execDetached(["sh", "-c", cmd, "_", wavPath])
+    }
 
     onKairosAlertNotifyChanged: {
         if (!kairosAlertNotify && (alertKind === "up" || alertKind === "down")) {
@@ -313,6 +341,7 @@ PluginComponent {
         alertRemainRatio = 1.0
         alertActive = true
         alertCountdownTimer.restart()
+        root.playIslandSound(alertKind, Boolean(item.suppressSound))
         if (item.sendDesktop && !root.islandNotifications && root.kairosAlertNotify) {
             const urg = (alertKind === "up" || alertKind === "down") ? "critical" : "normal"
             Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urg, alertSummary, alertBody])
@@ -344,6 +373,7 @@ PluginComponent {
             icon: opts.icon !== undefined ? String(opts.icon) : visual.icon,
             accent: opts.accent !== undefined ? opts.accent : visual.accent,
             wrapper: opts.wrapper || null,
+            suppressSound: Boolean(opts.suppressSound),
             durationMs: durationMs || 8000,
             sendDesktop: !!sendDesktop
         }
@@ -443,6 +473,8 @@ PluginComponent {
             const vis = resolveAppVisual(app, w.appIcon || "", w.desktopEntry || "", w.displayImage || "", w.fallbackIconName || "", kind)
             const acts = w.actions || []
             const actLabel = acts.length > 0 ? String(acts[0].text || "打开") : (app === "行情" ? "查看行情" : "")
+            const hints = (w.notification && w.notification.hints) ? w.notification.hints : ({})
+            const suppressSnd = Boolean(hints["suppress-sound"])
             root.triggerPreemptAlert(
                 kind,
                 fullText,
@@ -460,7 +492,8 @@ PluginComponent {
                     image: vis.image,
                     icon: vis.icon,
                     accent: vis.accent,
-                    wrapper: w
+                    wrapper: w,
+                    suppressSound: suppressSnd
                 }
             )
         }
@@ -917,6 +950,7 @@ PluginComponent {
         Qt.callLater(pushWorkerConfig)
         Qt.callLater(applyNotificationRouting)
         Qt.callLater(syncIncomingNotifications)
+        Qt.callLater(syncAudioMuteForScreenState)
     }
     Component.onDestruction: {
         _destroying = true
@@ -925,6 +959,9 @@ PluginComponent {
         dataWorker.running = false
         if (typeof NotificationService !== "undefined" && NotificationService.disablePopups) {
             NotificationService.disablePopups(false)
+        }
+        if (typeof AudioService !== "undefined" && AudioService.notificationsAudioMuted !== undefined) {
+            AudioService.notificationsAudioMuted = false
         }
     }
 
@@ -3449,15 +3486,16 @@ PluginComponent {
                                 { key: "showMusic", title: "播放时显示音乐", desc: "仅播放时出现在岛最左侧，暂停自动收起", def: true },
                                 { key: "showLyrics", title: "实时台词", desc: "播放时优先展示同步歌词（超长平滑滚动）", def: true },
                                 { key: "showVisualizer", title: "声波指示", desc: "播放时显示三柱微动声波", def: true },
-                                { key: "islandNotifications", title: "通知上岛（代替右上角弹窗）", desc: "所有系统/聊天/行情通知改为灵动岛提醒，仍保留历史", def: true },
-                                { key: "kairosAlertNotify", title: "行情异动抢占", desc: "检测到市场异动时临时上岛提醒 12 秒", def: true }
+                                { key: "islandNotifications", title: "通知上岛（代替右上角弹窗）", desc: "所有系统/聊天/行情通知改为灵动岛下延卡片，仍保留历史", def: true },
+                                { key: "islandSound", title: "通知提示音（息屏静音）", desc: "亮屏来消息播放提示音，锁屏或息屏自动完全静音", def: true },
+                                { key: "kairosAlertNotify", title: "行情异动抢占", desc: "检测到市场异动时临时弹出卡片提醒 12 秒", def: true }
                             ]
 
                             Rectangle {
                                 id: toggleRow
                                 required property var modelData
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 49
+                                Layout.preferredHeight: 44
                                 radius: 10
                                 color: Theme.withAlpha(Theme.surfaceText, 0.05)
                                 border.width: 1
