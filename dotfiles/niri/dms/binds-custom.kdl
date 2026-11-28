@@ -44,17 +44,29 @@ binds {
     Mod+Alt+L hotkey-overlay-title="Web: LINUX DO" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-linux\\.do__' scratch $HOME/.local/bin/google-chrome --app=https://linux.do";
     }
+    Mod+Alt+W hotkey-overlay-title="Chat: WeChat" {
+        spawn "sh" "-c" "exec $HOME/.local/bin/wechat-focus";
+    }
+    Mod+Alt+T hotkey-overlay-title="Chat: Telegram" {
+        spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^(org\\.telegram\\.desktop|TelegramDesktop)$' focus Telegram";
+    }
     Mod+Alt+A hotkey-overlay-title="AI: agy CLI" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^ai-cli-agy$' scratch kitty --class=ai-cli-agy -e $HOME/.local/bin/agy";
     }
     Mod+Alt+P hotkey-overlay-title="AI: pi CLI" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^ai-cli-pi$' scratch kitty --class=ai-cli-pi -e $HOME/.local/bin/pi";
     }
-    Mod+Alt+T hotkey-overlay-title="AI: T3 Code" {
+    Mod+Alt+3 hotkey-overlay-title="AI: T3 Code" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^com\\.t3tools\\.T3Code$' focus $HOME/.local/bin/t3code";
     }
     Mod+N hotkey-overlay-title="Notepad" {
         spawn "dms" "ipc" "call" "notepad" "toggle";
+    }
+    Mod+Shift+N hotkey-overlay-title="Notification Center" {
+        spawn "dms" "ipc" "call" "notifications" "toggle";
+    }
+    Mod+Shift+S hotkey-overlay-title="Control Center" {
+        spawn "dms" "ipc" "call" "control-center" "toggle";
     }
     Mod+E hotkey-overlay-title="File Manager" {
         spawn "nautilus" "-w";
@@ -76,9 +88,6 @@ binds {
     }
     Mod+Shift+W hotkey-overlay-title="Window Rules" {
         spawn "dms" "ipc" "call" "window-rules" "toggle";
-    }
-    Mod+Shift+C hotkey-overlay-title="WeChat: Show/Raise" {
-        spawn "sh" "-c" "exec $HOME/.local/bin/wechat-focus";
     }
 
     // === Terminal ===
