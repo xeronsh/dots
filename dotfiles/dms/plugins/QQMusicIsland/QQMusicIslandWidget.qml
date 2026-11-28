@@ -2,6 +2,8 @@ import QtQuick
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
+import Quickshell.Wayland
+import Quickshell.Services.Notifications
 import qs.Common
 import qs.Services
 import qs.Widgets
@@ -155,31 +157,157 @@ PluginComponent {
         return true
     }
 
-    // ==================== PREEMPTIVE ISLAND NOTIFICATION / ALERT QUEUE ====================
+    // ==================== PREEMPTIVE ISLAND DROP-DOWN NOTIFICATION CARD ====================
     property bool alertActive: false
+    property bool alertHovered: false
     property string alertKind: "neutral"   // "up" | "down" | "notif" | "notice"
     property string alertSource: ""        // "market" | "system"
-    property string alertTitle: ""
+    property string alertApp: ""           // App / source label (e.g. "微信", "Telegram", "行情")
+    property string alertSummary: ""       // Bold primary headline / sender
+    property string alertBody: ""          // Clean 1-2 line body content
+    property string alertTitle: ""         // Combined fallback
     property string alertDetail: ""
+    property string alertBadgeText: ""     // Optional micro-badge ("紧急" / "上冲" / "下杀")
+    property string alertActionLabel: ""   // Optional action button text
+    property string alertTimeText: "刚刚"
+    property string alertImage: ""         // Contact avatar / thumbnail URL
+    property string alertIcon: "material:notifications"  // Theme icon name, image:path, or material:name
+    property color alertCustomAccent: "transparent"
+    property var alertWrapperRef: null
     property real alertRemainRatio: 1.0
     property int alertDurationMs: 10000
     property double alertEndMs: 0
+    property double alertPausedLeftMs: 0
     property var alertQueue: []
     property var seenNotifIds: ({})
     property bool notifMonitorReady: false
 
+    readonly property bool alertIconIsVector: alertIcon.startsWith("material:")
     readonly property color alertAccentColor: {
         if (alertKind === "up") return "#30d158"
         if (alertKind === "down") return "#ff453a"
+        if (alertCustomAccent.a > 0) return alertCustomAccent
         if (alertKind === "notif" || alertKind === "notice") return Theme.primary
         return Theme.surfaceText
+    }
+
+    onAlertHoveredChanged: {
+        if (!alertActive) return
+        if (alertHovered) {
+            alertPausedLeftMs = Math.max(1200, alertEndMs - Date.now())
+            alertCountdownTimer.stop()
+        } else {
+            alertEndMs = Date.now() + (alertPausedLeftMs > 0 ? alertPausedLeftMs : 3500)
+            alertPausedLeftMs = 0
+            alertCountdownTimer.restart()
+        }
+    }
+
+    function resolveAppVisual(appName, appIcon, desktopEntry, displayImage, fallbackIconName, kind) {
+        const home = Quickshell.env("HOME") || ""
+        const low = (String(appName || "") + " " + String(desktopEntry || "") + " " + String(appIcon || "")).toLowerCase()
+        let icon = ""
+        let accent = "transparent"
+        let img = String(displayImage || "")
+
+        // Explicit well-known app icons + brand accents (covers notify-send -a "微信" / real apps alike)
+        if (/wechat|微信/.test(low)) {
+            icon = "wechat"
+            accent = "#07c160"
+        } else if (/telegram|电报|\btg\b/.test(low)) {
+            icon = "org.telegram.desktop"
+            accent = "#29a9eb"
+        } else if (/kairos|行情/.test(low) || kind === "up" || kind === "down") {
+            icon = home ? ("image:" + home + "/.local/share/icons/kairos-desk.png") : (kind === "up" ? "material:trending_up" : "material:trending_down")
+            accent = kind === "up" ? "#30d158" : (kind === "down" ? "#ff453a" : "#f5a524")
+        } else if (/qqmusic|qq音乐|qq 音乐/.test(low)) {
+            icon = "qqmusic"
+            accent = "#31c27c"
+        } else if (/t3\s*code|t3code/.test(low)) {
+            icon = home ? ("image:" + home + "/.local/share/icons/t3code.png") : "material:code"
+            accent = "#8b5cf6"
+        } else if (/chrome|chromium|浏览器/.test(low)) {
+            icon = "google-chrome"
+            accent = "#4285f4"
+        } else if (/firefox|火狐/.test(low)) {
+            icon = "firefox"
+            accent = "#ff7139"
+        } else if (/kitty|终端|terminal|alacritty/.test(low)) {
+            icon = "kitty"
+            accent = "#a78bfa"
+        } else if (/flclash|clash|代理/.test(low)) {
+            icon = "FlClash"
+            accent = "#38bdf8"
+        } else if (/vscode|visual studio code|\bcode\b/.test(low)) {
+            icon = "vscode"
+            accent = "#007acc"
+        } else if (/discord/.test(low)) {
+            icon = "discord"
+            accent = "#5865f2"
+        } else if (/slack/.test(low)) {
+            icon = "slack"
+            accent = "#e01e5a"
+        } else if (/steam/.test(low)) {
+            icon = "steam"
+            accent = "#66c0f4"
+        } else if (/mail|thunderbird|邮件/.test(low)) {
+            icon = "material:mail"
+            accent = "#60a5fa"
+        } else if (/battery|power|电池|电源/.test(low)) {
+            icon = "material:battery_alert"
+            accent = "#f5a524"
+        } else if (/network|wifi|nm-applet|网络/.test(low)) {
+            icon = "material:wifi"
+            accent = "#38bdf8"
+        } else if (/bluetooth|蓝牙/.test(low)) {
+            icon = "material:bluetooth"
+            accent = "#60a5fa"
+        } else if (/screenshot|grim|截图/.test(low)) {
+            icon = "material:photo_camera"
+            accent = "#a78bfa"
+        } else if (/clipboard|剪贴板/.test(low)) {
+            icon = "material:content_copy"
+            accent = "#94a3b8"
+        }
+
+        // Prefer real notification-provided theme/file app icon if no explicit icon matched yet
+        if (!icon && fallbackIconName && fallbackIconName.length > 0) {
+            icon = String(fallbackIconName)
+        }
+        if (!icon && typeof NotificationService !== "undefined" && NotificationService.notificationAppIcon) {
+            const fromSvc = NotificationService.notificationAppIcon(appIcon || "", desktopEntry || "")
+            if (fromSvc) icon = String(fromSvc)
+        }
+        if (!icon && appName && typeof DesktopEntries !== "undefined" && DesktopEntries.heuristicLookup) {
+            const entry = DesktopEntries.heuristicLookup(appName)
+            if (entry && entry.icon) icon = String(entry.icon)
+        }
+        if (!icon) {
+            if (kind === "up") icon = "material:trending_up"
+            else if (kind === "down") icon = "material:trending_down"
+            else icon = "material:notifications"
+        }
+
+        return { image: img, icon: icon, accent: accent }
     }
 
     function showAlertItem(item) {
         alertKind = item.kind || "notif"
         alertSource = item.source || "system"
+        alertApp = String(item.app || "通知")
         alertTitle = String(item.title || "")
+        alertSummary = String(item.summary || item.title || item.app || "")
+        alertBody = String(item.body !== undefined ? item.body : (item.detail || ""))
         alertDetail = String(item.detail || "")
+        alertBadgeText = String(item.badge || "")
+        alertActionLabel = String(item.actionLabel || (alertSource === "market" ? "查看行情" : ""))
+        alertTimeText = String(item.timeText || "刚刚")
+        alertImage = String(item.image || "")
+        alertIcon = String(item.icon || "material:notifications")
+        alertCustomAccent = item.accent || "transparent"
+        alertWrapperRef = item.wrapper || null
+        alertHovered = false
+        alertPausedLeftMs = 0
         alertDurationMs = Math.max(4000, item.durationMs || 8000)
         alertEndMs = Date.now() + alertDurationMs
         alertRemainRatio = 1.0
@@ -187,16 +315,35 @@ PluginComponent {
         alertCountdownTimer.restart()
         if (item.sendDesktop && !root.islandNotifications && root.kairosAlertNotify) {
             const urg = (alertKind === "up" || alertKind === "down") ? "critical" : "normal"
-            Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urg, alertTitle, alertDetail])
+            Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urg, alertSummary, alertBody])
         }
     }
 
-    function triggerPreemptAlert(kind, title, detail, durationMs, sendDesktop, source) {
+    function triggerPreemptAlert(kind, title, detail, durationMs, sendDesktop, source, extra) {
+        const opts = extra || {}
+        const src = source || ((kind === "up" || kind === "down") ? "market" : "system")
+        const appLabel = opts.app !== undefined ? String(opts.app) : (src === "market" ? "行情" : "通知")
+        const visual = resolveAppVisual(appLabel, opts.appIcon || "", opts.desktopEntry || "", opts.image || "", opts.icon || "", kind)
+        let badge = opts.badge !== undefined ? String(opts.badge) : ""
+        if (!badge) {
+            if (kind === "up") badge = "上冲"
+            else if (kind === "down") badge = src === "market" ? "下杀" : "紧急"
+        }
         const item = {
             kind: kind || "notif",
-            source: source || ((kind === "up" || kind === "down") ? "market" : "system"),
+            source: src,
+            app: appLabel,
             title: String(title || ""),
+            summary: opts.summary !== undefined ? String(opts.summary) : String(title || ""),
+            body: opts.body !== undefined ? String(opts.body) : String(detail || ""),
             detail: String(detail || ""),
+            badge: badge,
+            actionLabel: opts.actionLabel !== undefined ? String(opts.actionLabel) : (src === "market" ? "查看行情" : ""),
+            timeText: opts.timeText || "刚刚",
+            image: opts.image !== undefined ? String(opts.image) : visual.image,
+            icon: opts.icon !== undefined ? String(opts.icon) : visual.icon,
+            accent: opts.accent !== undefined ? opts.accent : visual.accent,
+            wrapper: opts.wrapper || null,
             durationMs: durationMs || 8000,
             sendDesktop: !!sendDesktop
         }
@@ -213,6 +360,8 @@ PluginComponent {
 
     function dismissAlert() {
         alertCountdownTimer.stop()
+        alertHovered = false
+        alertPausedLeftMs = 0
         if (alertQueue.length > 0) {
             const q = alertQueue.slice()
             const next = q.shift()
@@ -221,29 +370,50 @@ PluginComponent {
             return
         }
         alertActive = false
+        alertWrapperRef = null
         alertRemainRatio = 0
     }
 
     function dismissAllAlerts() {
         alertQueue = []
         alertCountdownTimer.stop()
+        alertHovered = false
+        alertPausedLeftMs = 0
         alertActive = false
+        alertWrapperRef = null
         alertRemainRatio = 0
+    }
+
+    function activateCurrentAlert() {
+        if (alertSource === "market") {
+            mainTab = 1
+            dismissAllAlerts()
+            triggerPopout()
+            return
+        }
+        const w = alertWrapperRef
+        if (w && w.actions && w.actions.length > 0) {
+            try { w.actions[0].invoke() } catch (_) {}
+            dismissAlert()
+            return
+        }
+        dismissAlert()
     }
 
     Timer {
         id: alertCountdownTimer
-        interval: 100
+        interval: 60
         repeat: true
         running: false
         onTriggered: {
+            if (root.alertHovered) return
             const left = root.alertEndMs - Date.now()
             if (left <= 0) root.dismissAlert()
             else root.alertRemainRatio = Math.max(0, Math.min(1, left / root.alertDurationMs))
         }
     }
 
-    // Intercept ALL DMS desktop notifications onto the Dynamic Island (replaces top-right popups!)
+    // Intercept ALL DMS desktop notifications onto the Dynamic Island Drop-Down Card (replaces top-right popups!)
     function syncIncomingNotifications() {
         if (typeof NotificationService === "undefined" || !NotificationService.allWrappers) return
         const wrappers = NotificationService.allWrappers
@@ -261,15 +431,38 @@ PluginComponent {
             const body = String(w.body || w.notification.body || "").replace(/\s+/g, " ").trim()
             // Avoid double-alerting our own Kairos notifications when already pushed directly
             if (app === "行情" && root.alertActive && root.alertSource === "market") continue
-            const msgPart = (sum && body && body !== sum) ? (sum + ": " + body) : (sum || body)
-            const text = [app, msgPart].filter(Boolean).join(" · ")
-            if (!text) continue
+            const summaryLine = sum || body || app
+            const bodyLine = (sum && body && body !== sum) ? body : ""
+            const fullText = [app, summaryLine, bodyLine].filter(Boolean).join(" · ")
+            if (!summaryLine) continue
             const urg = w.urgency
-            const isCrit = (urg === 2 || String(urg).toLowerCase().indexOf("critical") >= 0)
+            const isCrit = (urg === NotificationUrgency.Critical || urg === 2 || String(urg).toLowerCase().indexOf("critical") >= 0)
             const kind = isCrit
-                ? (text.indexOf("上冲") >= 0 ? "up" : "down")
-                : (text.indexOf("上冲") >= 0 ? "up" : (text.indexOf("下杀") >= 0 ? "down" : "notif"))
-            root.triggerPreemptAlert(kind, text, body, isCrit ? 12000 : 7500, false, app === "行情" ? "market" : "system")
+                ? (fullText.indexOf("上冲") >= 0 ? "up" : "down")
+                : (fullText.indexOf("上冲") >= 0 ? "up" : (fullText.indexOf("下杀") >= 0 ? "down" : "notif"))
+            const vis = resolveAppVisual(app, w.appIcon || "", w.desktopEntry || "", w.displayImage || "", w.fallbackIconName || "", kind)
+            const acts = w.actions || []
+            const actLabel = acts.length > 0 ? String(acts[0].text || "打开") : (app === "行情" ? "查看行情" : "")
+            root.triggerPreemptAlert(
+                kind,
+                fullText,
+                bodyLine,
+                isCrit ? 12000 : 7500,
+                false,
+                app === "行情" ? "market" : "system",
+                {
+                    app: app || "系统通知",
+                    summary: summaryLine,
+                    body: bodyLine,
+                    badge: isCrit ? (fullText.indexOf("上冲") >= 0 ? "上冲" : (app === "行情" ? "下杀" : "紧急")) : "",
+                    actionLabel: actLabel,
+                    timeText: "刚刚",
+                    image: vis.image,
+                    icon: vis.icon,
+                    accent: vis.accent,
+                    wrapper: w
+                }
+            )
         }
         // Keep seen map bounded
         const keys = Object.keys(nextSeen)
@@ -395,8 +588,8 @@ PluginComponent {
         || (useQqmSource && currentQqmTrack !== null)
         || (mpris !== null && (mpris.trackTitle || "").length > 0)
 
-    readonly property bool musicBarVisible: !alertActive && showMusic && isPlaying
-    readonly property bool tickerBarVisible: !alertActive && showTicker && tickerSymbols.length > 0
+    readonly property bool musicBarVisible: showMusic && isPlaying
+    readonly property bool tickerBarVisible: showTicker && tickerSymbols.length > 0
 
     readonly property string trackTitle: {
         if (simActive && simTrackTitle.length > 0) return simTrackTitle
@@ -1178,31 +1371,406 @@ PluginComponent {
         }
     }
 
+    // ==================== FLOATING DYNAMIC ISLAND DROP-DOWN NOTIFICATION CARD ====================
+    // Extends gracefully downward beneath the center island — never cramps the bar pill!
+    PanelWindow {
+        id: islandDropCard
+
+        readonly property bool cardShouldShow: root.alertActive && !root.interactionActive && root.surfaceLive
+        visible: cardShouldShow || cardContainer.opacity > 0.01
+        screen: root.parentScreen || (Quickshell.screens.length > 0 ? Quickshell.screens[0] : null)
+
+        WlrLayershell.namespace: "dms:island-notification-drop"
+        WlrLayershell.layer: WlrLayer.Overlay
+        WlrLayershell.exclusiveZone: -1
+        WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+
+        anchors {
+            top: true
+        }
+        margins.top: Math.max(36, Math.round(root.barThickness) + 2)
+        color: "transparent"
+
+        implicitWidth: 428
+        implicitHeight: Math.max(88, cardShell.implicitHeight + 22)
+
+        Item {
+            id: cardContainer
+            anchors.horizontalCenter: parent.horizontalCenter
+            y: islandDropCard.cardShouldShow ? 4 : -14
+            width: 404
+            height: cardShell.implicitHeight
+            opacity: islandDropCard.cardShouldShow ? 1.0 : 0.0
+            scale: islandDropCard.cardShouldShow ? 1.0 : 0.94
+            transformOrigin: Item.Top
+
+            Behavior on y {
+                NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+            }
+            Behavior on opacity {
+                NumberAnimation { duration: 190; easing.type: Easing.OutCubic }
+            }
+            Behavior on scale {
+                NumberAnimation { duration: 240; easing.type: Easing.OutCubic }
+            }
+
+            // Soft layered elevation shadow
+            Rectangle {
+                anchors.fill: cardShell
+                anchors.margins: -3
+                anchors.topMargin: 2
+                anchors.bottomMargin: -6
+                radius: 23
+                color: Qt.rgba(0, 0, 0, 0.28)
+            }
+            Rectangle {
+                anchors.fill: cardShell
+                anchors.margins: -1
+                anchors.topMargin: 1
+                anchors.bottomMargin: -3
+                radius: 21
+                color: Qt.rgba(0, 0, 0, 0.34)
+            }
+
+            // Main Frosted Obsidian Dynamic Island Card
+            Rectangle {
+                id: cardShell
+                width: parent.width
+                implicitHeight: Math.max(70, cardMainRow.implicitHeight + 24)
+                radius: 20
+                clip: true
+                border.width: 1
+                border.color: {
+                    const isUrg = root.alertKind === "up" || root.alertKind === "down"
+                    return Theme.withAlpha(root.alertAccentColor, isUrg ? 0.36 : 0.22)
+                }
+
+                gradient: Gradient {
+                    GradientStop { position: 0.0; color: Qt.rgba(0.105, 0.110, 0.145, 0.97) }
+                    GradientStop { position: 1.0; color: Qt.rgba(0.072, 0.076, 0.102, 0.97) }
+                }
+
+                // Subtle left-side brand ambient wash
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.bottom: parent.bottom
+                    anchors.left: parent.left
+                    width: 168
+                    gradient: Gradient {
+                        orientation: Gradient.Horizontal
+                        GradientStop { position: 0.0; color: Theme.withAlpha(root.alertAccentColor, (root.alertKind === "up" || root.alertKind === "down") ? 0.18 : 0.12) }
+                        GradientStop { position: 1.0; color: "transparent" }
+                    }
+                }
+
+                // Delicate specular top rim highlight
+                Rectangle {
+                    anchors.top: parent.top
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.leftMargin: 18
+                    anchors.rightMargin: 18
+                    anchors.topMargin: 1
+                    height: 1
+                    color: Qt.rgba(1, 1, 1, 0.11)
+                }
+
+                HoverHandler {
+                    id: cardHover
+                    onHoveredChanged: root.alertHovered = hovered
+                }
+
+                MouseArea {
+                    anchors.fill: parent
+                    acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: mouse => {
+                        if (mouse.button === Qt.RightButton) root.dismissAlert()
+                        else root.activateCurrentAlert()
+                    }
+                }
+
+                RowLayout {
+                    id: cardMainRow
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    anchors.leftMargin: 14
+                    anchors.rightMargin: 14
+                    anchors.topMargin: 12
+                    spacing: 12
+
+                    // Left: High-res 42x42 App Icon / Contact Avatar (+ corner app badge when avatar is present)
+                    Item {
+                        Layout.preferredWidth: 44
+                        Layout.preferredHeight: 44
+                        Layout.alignment: Qt.AlignVCenter
+
+                        Rectangle {
+                            id: dropIconSquircle
+                            anchors.centerIn: parent
+                            width: 42
+                            height: 42
+                            radius: 12
+                            color: (dropAvatarImg.status === Image.Ready || !root.alertIconIsVector)
+                                ? Qt.rgba(1, 1, 1, 0.04)
+                                : Theme.withAlpha(root.alertAccentColor, 0.18)
+                            border.width: 1
+                            border.color: (dropAvatarImg.status === Image.Ready || !root.alertIconIsVector)
+                                ? Qt.rgba(1, 1, 1, 0.10)
+                                : Theme.withAlpha(root.alertAccentColor, 0.30)
+                            clip: true
+
+                            Image {
+                                id: dropAvatarImg
+                                anchors.fill: parent
+                                source: root.alertImage
+                                fillMode: Image.PreserveAspectCrop
+                                smooth: true
+                                mipmap: true
+                                asynchronous: true
+                                visible: root.alertImage.length > 0 && status === Image.Ready
+                            }
+
+                            AppIconRenderer {
+                                anchors.centerIn: parent
+                                width: root.alertIconIsVector ? 26 : 34
+                                height: width
+                                visible: dropAvatarImg.status !== Image.Ready
+                                iconValue: root.alertIcon
+                                iconSize: root.alertIconIsVector ? 26 : 34
+                                iconColor: root.alertAccentColor
+                                materialIconSizeAdjustment: 2
+                                fallbackText: root.alertApp.length > 0 ? root.alertApp.charAt(0).toUpperCase() : "N"
+                                fallbackBackgroundColor: Theme.withAlpha(root.alertAccentColor, 0.22)
+                                fallbackTextColor: root.alertAccentColor
+                                fallbackRadius: 10
+                            }
+                        }
+
+                        // iOS-style corner app badge when contact avatar is shown
+                        Rectangle {
+                            visible: dropAvatarImg.status === Image.Ready && root.alertIcon.length > 0
+                            width: 18
+                            height: 18
+                            radius: 6
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            color: "#14151c"
+                            border.width: 2
+                            border.color: "#14151c"
+                            clip: true
+
+                            AppIconRenderer {
+                                anchors.centerIn: parent
+                                width: 14
+                                height: 14
+                                iconValue: root.alertIcon
+                                iconSize: 14
+                                iconColor: root.alertAccentColor
+                                materialIconSizeAdjustment: 2
+                                fallbackText: ""
+                                fallbackBackgroundColor: "transparent"
+                            }
+                        }
+                    }
+
+                    // Middle: App Header + Bold Summary + Clean 2-Line Body
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignVCenter
+                        spacing: 3
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            StyledText {
+                                text: root.alertApp
+                                color: (root.alertKind === "up" || root.alertKind === "down" || root.alertCustomAccent.a > 0)
+                                    ? root.alertAccentColor
+                                    : Qt.rgba(1, 1, 1, 0.72)
+                                font.pixelSize: 12
+                                font.weight: Font.Bold
+                                maximumLineCount: 1
+                                elide: Text.ElideRight
+                            }
+
+                            Rectangle {
+                                visible: root.alertBadgeText.length > 0
+                                implicitWidth: badgeLabel.implicitWidth + 10
+                                implicitHeight: 16
+                                radius: 5
+                                color: Theme.withAlpha(root.alertAccentColor, 0.20)
+                                border.width: 1
+                                border.color: Theme.withAlpha(root.alertAccentColor, 0.35)
+
+                                StyledText {
+                                    id: badgeLabel
+                                    anchors.centerIn: parent
+                                    text: root.alertBadgeText
+                                    color: root.alertAccentColor
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                }
+                            }
+
+                            StyledText {
+                                text: root.alertTimeText
+                                color: Qt.rgba(1, 1, 1, 0.42)
+                                font.pixelSize: 11
+                            }
+
+                            Rectangle {
+                                visible: root.alertQueue.length > 0
+                                implicitWidth: dropQueueLabel.implicitWidth + 10
+                                implicitHeight: 16
+                                radius: 8
+                                color: Theme.withAlpha(root.alertAccentColor, 0.20)
+
+                                StyledText {
+                                    id: dropQueueLabel
+                                    anchors.centerIn: parent
+                                    text: "+" + root.alertQueue.length
+                                    color: root.alertAccentColor
+                                    font.pixelSize: 10
+                                    font.weight: Font.Bold
+                                }
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            // Subtle action chip if notification is actionable
+                            Rectangle {
+                                visible: root.alertActionLabel.length > 0
+                                implicitWidth: actBtnLabel.implicitWidth + 14
+                                implicitHeight: 20
+                                radius: 10
+                                color: actBtnArea.containsMouse
+                                    ? Theme.withAlpha(root.alertAccentColor, 0.30)
+                                    : Theme.withAlpha(root.alertAccentColor, 0.16)
+                                border.width: 1
+                                border.color: Theme.withAlpha(root.alertAccentColor, 0.32)
+
+                                StyledText {
+                                    id: actBtnLabel
+                                    anchors.centerIn: parent
+                                    text: root.alertActionLabel
+                                    color: root.alertAccentColor
+                                    font.pixelSize: 11
+                                    font.weight: Font.DemiBold
+                                }
+
+                                MouseArea {
+                                    id: actBtnArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.activateCurrentAlert()
+                                }
+                            }
+
+                            // Crisp circular close button
+                            Rectangle {
+                                implicitWidth: 20
+                                implicitHeight: 20
+                                radius: 10
+                                color: closeBtnArea.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.06)
+
+                                StyledText {
+                                    anchors.centerIn: parent
+                                    text: "×"
+                                    color: closeBtnArea.containsMouse ? "#ffffff" : Qt.rgba(1, 1, 1, 0.62)
+                                    font.pixelSize: 13
+                                    font.weight: Font.Medium
+                                }
+
+                                MouseArea {
+                                    id: closeBtnArea
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.dismissAlert()
+                                }
+                            }
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            text: root.alertSummary
+                            color: "#f5f6fa"
+                            font.pixelSize: 14
+                            font.weight: Font.Bold
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                        }
+
+                        StyledText {
+                            Layout.fillWidth: true
+                            visible: root.alertBody.length > 0
+                            text: root.alertBody
+                            color: Qt.rgba(0.92, 0.93, 0.97, 0.80)
+                            font.pixelSize: 12
+                            font.weight: Font.Normal
+                            wrapMode: Text.Wrap
+                            elide: Text.ElideRight
+                            maximumLineCount: 2
+                            lineHeight: 1.28
+                        }
+                    }
+                }
+
+                // Delicate inset bottom progress rail
+                Item {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    anchors.leftMargin: 18
+                    anchors.rightMargin: 18
+                    anchors.bottomMargin: 3
+                    height: 2
+
+                    Rectangle {
+                        anchors.fill: parent
+                        radius: 1
+                        color: Qt.rgba(1, 1, 1, 0.06)
+                    }
+
+                    Rectangle {
+                        anchors.left: parent.left
+                        height: 2
+                        radius: 1
+                        width: parent.width * root.alertRemainRatio
+                        color: Theme.withAlpha(root.alertAccentColor, 0.82)
+                    }
+                }
+            }
+        }
+    }
+
     // ==================== TRUE iOS / macOS DYNAMIC ISLAND BAR PILL ====================
-    // - Preempt Alert:   [ Notification / Market Alert (LEFTMOST) ] | [ Clock ]
-    // - Playing Music:   [ Music + Lyrics (LEFTMOST) ] | [ Clock ] | [ Live WS Ticker (tight spacing) ]
+    // - Playing Music:   [ Waveform + Cover + Live Lyrics (LEFTMOST) ] | [ Clock ] | [ Live WS Ticker ]
     // - Idle Baseline:   [ Clock ] | [ Live WS Ticker (tight spacing) ]
+    // - Notifications:   Expand downward below the island as a frosted floating card (never cramps bar!)
     horizontalBarPill: Component {
         Item {
             id: pillFrame
 
-            readonly property bool showAlertSlot: root.alertActive
             readonly property bool showMusicSlot: root.musicBarVisible
             readonly property bool showTickerSlot: root.tickerBarVisible
-            readonly property bool anyActive: root.showClock || showAlertSlot || showMusicSlot || showTickerSlot
+            readonly property bool anyActive: root.showClock || showMusicSlot || showTickerSlot
 
             readonly property int clockSlotW: root.showClock ? 108 : 0
-            readonly property int alertSlotW: showAlertSlot ? 276 : 0
             readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 222 : 200) : 0
             // Compact fixed width for 1 or 2 coins so prices never truncate and gap stays tight (10px)
             readonly property int tickerSlotW: showTickerSlot
                 ? (root.barTickerPairs.length >= 2 ? 204 : 100)
                 : 0
-            readonly property int sepLeftW: ((showAlertSlot || showMusicSlot) && (root.showClock || showTickerSlot)) ? 12 : 0
+            readonly property int sepLeftW: (showMusicSlot && (root.showClock || showTickerSlot)) ? 12 : 0
             readonly property int sepRightW: (root.showClock && showTickerSlot) ? 12 : 0
             readonly property int fallbackW: anyActive ? 0 : 40
 
-            implicitWidth: Math.max(48, clockSlotW + sepLeftW + sepRightW + alertSlotW + musicSlotW + tickerSlotW + fallbackW + 10)
+            implicitWidth: Math.max(48, clockSlotW + sepLeftW + sepRightW + musicSlotW + tickerSlotW + fallbackW + 10)
             implicitHeight: Math.max(22, root.widgetThickness - 6)
             clip: true
 
@@ -1227,57 +1795,7 @@ PluginComponent {
                     }
                 }
 
-                // LEFTMOST (PRIORITY 1): Preemptive Alert / System Notification Banner
-                Item {
-                    visible: pillFrame.showAlertSlot
-                    width: visible ? 276 : 0
-                    height: 22
-
-                    Rectangle {
-                        anchors.fill: parent
-                        anchors.topMargin: 1
-                        anchors.bottomMargin: 1
-                        radius: 10
-                        color: Theme.withAlpha(root.alertAccentColor, 0.16)
-                        border.width: 1
-                        border.color: Theme.withAlpha(root.alertAccentColor, 0.50)
-
-                        StyledText {
-                            anchors.verticalCenter: parent.verticalCenter
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            horizontalAlignment: Text.AlignHCenter
-                            text: root.alertTitle
-                            color: root.alertAccentColor
-                            font.pixelSize: 11
-                            font.weight: Font.Bold
-                            elide: Text.ElideRight
-                            maximumLineCount: 1
-                        }
-
-                        Item {
-                            anchors.left: parent.left
-                            anchors.right: parent.right
-                            anchors.bottom: parent.bottom
-                            anchors.leftMargin: 10
-                            anchors.rightMargin: 10
-                            anchors.bottomMargin: 1
-                            height: 2
-
-                            Rectangle {
-                                anchors.left: parent.left
-                                height: 2
-                                radius: 1
-                                width: parent.width * root.alertRemainRatio
-                                color: Theme.withAlpha(root.alertAccentColor, 0.85)
-                            }
-                        }
-                    }
-                }
-
-                // LEFTMOST (PRIORITY 2): Active Music + Live Lyrics (Waveform leftmost -> Cover -> Lyrics)
+                // LEFTMOST: Active Music + Live Lyrics (Waveform leftmost -> Cover -> Lyrics)
                 Item {
                     visible: pillFrame.showMusicSlot
                     width: visible ? (root.showVisualizer ? 222 : 200) : 0
