@@ -1,43 +1,44 @@
 #!/usr/bin/env node
-// Persistent, hardened data worker for DMS Dynamic Island.
-// - O(1) byte-safe tail reads (open -> fstat -> bytesRead -> byte-level newline trim -> UTF-8 decode)
-// - Validates every JSON record as a plain object and checks snapshot freshness on every tick
-// - Live minimal ticker prices via Binance Futures (through local kairos-proxy 127.0.0.1:7898)
-//   with per-symbol OKX SWAP perpetual fallback, positive-price validation, generation fencing,
-//   and child process cancellation on shutdown/config disable.
+// Persistent real-time WebSocket + O(1) Kairos JSONL worker for DMS Dynamic Island.
+// - Primary ticker: Real-time Binance Futures combined WebSocket stream
+//   (`wss://fstream.binance.com/stream?streams=<sym>@miniTicker/...`) over local HTTP CONNECT proxy
+//   (127.0.0.1:7898), zero polling forks, sub-second price updates with full decimal precision!
+// - Fallback ticker: Real-time OKX SWAP WebSocket (`wss://ws.okx.com:8443/ws/v5/public`) for symbols
+//   not on Binance or when Binance proxy is unreachable.
+// - Kairos monitor: O(1) byte-safe tail reads (open -> fstat -> bytesRead -> byte-level newline trim)
+//   with per-tick freshness validation.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { execFile } from "node:child_process";
 import readline from "node:readline";
+import tls from "node:tls";
 
 const KAIROS_DIR = path.join(os.homedir(), ".local/share/kairos");
-const PROXY_URL = process.env.ISLAND_BINANCE_PROXY || "http://127.0.0.1:7898";
+const PROXY_HOST = process.env.ISLAND_BINANCE_PROXY_HOST || "127.0.0.1";
+const PROXY_PORT = Number(process.env.ISLAND_BINANCE_PROXY_PORT || 7898);
 const TAIL_BYTES = 32768;
 const STALE_SNAPSHOT_MS = 180000;
+const EMIT_THROTTLE_MS = 350;
 
 let state = {
   tickerEnabled: true,
   kairosEnabled: true,
   symbols: ["BTCUSDT", "ETHUSDT"],
-  tickerIntervalMs: 5000,
   kairosIntervalMs: 4000,
 };
 
 let booted = false;
 let configGen = 0;
-let tickerTimer = null;
 let kairosTimer = null;
 let bootFallbackTimer = null;
-let tickerInFlight = false;
-let tickerDirty = false;
-let tickerBackoff = 0;
+let emitTimer = null;
+let emitPending = false;
 
-// Active child curl processes for clean cancellation
-const activeChildren = new Set();
-
-// Cached file signatures so we don't re-read unchanged files, while still checking freshness every tick
+// Live prices map: { BTCUSDT: { price: 59525.4, raw: "59525.40", source: "binance-ws", ts: ms } }
+let livePrices = {};
 const fileCache = new Map();
 
 function emit(obj) {
@@ -58,6 +59,456 @@ function normalizeSymbol(raw) {
   return s + "USDT";
 }
 
+function hhmm(isoOrMs) {
+  if (!isoOrMs) return "";
+  const d = new Date(isoOrMs);
+  if (Number.isNaN(d.getTime())) return "";
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+
+function num(v, fallback = 0) {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+// ==================== MINIMAL ZERO-DEP RFC-6455 WEBSOCKET CLIENT ====================
+// Supports direct TLS (`wss://`) AND TLS tunneled through an HTTP CONNECT proxy.
+class MiniWS {
+  constructor({ host, port, path: reqPath, proxyHost, proxyPort, onOpen, onMessage, onClose }) {
+    this.host = host;
+    this.port = port || 443;
+    this.reqPath = reqPath || "/";
+    this.proxyHost = proxyHost || "";
+    this.proxyPort = proxyPort || 0;
+    this.onOpen = onOpen;
+    this.onMessage = onMessage;
+    this.onClose = onClose;
+    this.socket = null;
+    this.rawSocket = null;
+    this.closed = false;
+    this.upgraded = false;
+    this.buf = Buffer.alloc(0);
+    this.pingTimer = null;
+    this.lastActivity = Date.now();
+  }
+
+  connect() {
+    if (this.closed) return;
+    if (this.proxyHost && this.proxyPort) {
+      const raw = net.connect({ host: this.proxyHost, port: this.proxyPort });
+      this.rawSocket = raw;
+      raw.setTimeout(8000);
+      raw.on("timeout", () => this.close("proxy-timeout"));
+      raw.on("error", () => this.close("proxy-error"));
+      raw.on("connect", () => {
+        raw.write(
+          `CONNECT ${this.host}:${this.port} HTTP/1.1\r\n` +
+          `Host: ${this.host}:${this.port}\r\n` +
+          `Proxy-Connection: Keep-Alive\r\n\r\n`
+        );
+      });
+      let hdrBuf = Buffer.alloc(0);
+      const onProxyData = (chunk) => {
+        hdrBuf = Buffer.concat([hdrBuf, chunk]);
+        const idx = hdrBuf.indexOf("\r\n\r\n");
+        if (idx === -1) {
+          if (hdrBuf.length > 8192) this.close("proxy-header-too-large");
+          return;
+        }
+        raw.removeListener("data", onProxyData);
+        raw.setTimeout(0);
+        const statusLine = hdrBuf.subarray(0, idx).toString("latin1").split("\r\n")[0] || "";
+        if (!/^HTTP\/1\.[01]\s+200\b/.test(statusLine)) {
+          this.close("proxy-reject");
+          return;
+        }
+        const tlsSock = tls.connect({
+          socket: raw,
+          servername: this.host,
+        });
+        this._attachTls(tlsSock);
+      };
+      raw.on("data", onProxyData);
+    } else {
+      const tlsSock = tls.connect({
+        host: this.host,
+        port: this.port,
+        servername: this.host,
+      });
+      this._attachTls(tlsSock);
+    }
+  }
+
+  _attachTls(sock) {
+    if (this.closed) {
+      try { sock.destroy(); } catch (_) {}
+      return;
+    }
+    this.socket = sock;
+    sock.setTimeout(12000);
+    sock.on("timeout", () => this.close("tls-timeout"));
+    sock.on("error", () => this.close("tls-error"));
+    sock.on("close", () => this.close("socket-close"));
+    sock.on("secureConnect", () => {
+      if (this.closed) return;
+      sock.setTimeout(0);
+      const key = crypto.randomBytes(16).toString("base64");
+      sock.write(
+        `GET ${this.reqPath} HTTP/1.1\r\n` +
+        `Host: ${this.host}\r\n` +
+        `Upgrade: websocket\r\n` +
+        `Connection: Upgrade\r\n` +
+        `Sec-WebSocket-Key: ${key}\r\n` +
+        `Sec-WebSocket-Version: 13\r\n\r\n`
+      );
+    });
+    sock.on("data", (chunk) => this._onData(chunk));
+  }
+
+  _onData(chunk) {
+    if (this.closed) return;
+    this.lastActivity = Date.now();
+    this.buf = Buffer.concat([this.buf, chunk]);
+    if (!this.upgraded) {
+      const idx = this.buf.indexOf("\r\n\r\n");
+      if (idx === -1) {
+        if (this.buf.length > 16384) this.close("ws-header-too-large");
+        return;
+      }
+      const head = this.buf.subarray(0, idx).toString("latin1");
+      if (!/^HTTP\/1\.1\s+101\b/.test(head.split("\r\n")[0] || "")) {
+        this.close("ws-upgrade-failed");
+        return;
+      }
+      this.buf = this.buf.subarray(idx + 4);
+      this.upgraded = true;
+      this._startHeartbeat();
+      if (this.onOpen) this.onOpen();
+    }
+    this._drainFrames();
+  }
+
+  _drainFrames() {
+    while (!this.closed && this.buf.length >= 2) {
+      const b0 = this.buf[0];
+      const b1 = this.buf[1];
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (this.buf.length < 4) return;
+        len = this.buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (this.buf.length < 10) return;
+        const hi = this.buf.readUInt32BE(2);
+        const lo = this.buf.readUInt32BE(6);
+        if (hi > 0 || lo > 2 * 1024 * 1024) {
+          this.close("frame-too-large");
+          return;
+        }
+        len = lo;
+        offset = 10;
+      }
+      const maskBytes = masked ? 4 : 0;
+      if (this.buf.length < offset + maskBytes + len) return;
+      let payload = this.buf.subarray(offset + maskBytes, offset + maskBytes + len);
+      if (masked) {
+        const mask = this.buf.subarray(offset, offset + 4);
+        const out = Buffer.allocUnsafe(len);
+        for (let i = 0; i < len; i++) out[i] = payload[i] ^ mask[i & 3];
+        payload = out;
+      }
+      this.buf = this.buf.subarray(offset + maskBytes + len);
+
+      if (opcode === 0x08) {
+        this.close("remote-close");
+        return;
+      } else if (opcode === 0x09) {
+        this._sendFrame(0x0a, payload); // Pong
+      } else if (opcode === 0x0a) {
+        // Pong received
+      } else if (opcode === 0x01) {
+        if (this.onMessage) this.onMessage(payload.toString("utf8"));
+      }
+    }
+  }
+
+  _sendFrame(opcode, payloadBuf) {
+    if (this.closed || !this.socket || !this.upgraded) return;
+    const len = payloadBuf.length;
+    const mask = crypto.randomBytes(4);
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(6);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | len;
+      mask.copy(header, 2);
+    } else if (len < 65536) {
+      header = Buffer.alloc(8);
+      header[0] = 0x80 | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+      mask.copy(header, 4);
+    } else {
+      return;
+    }
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i++) masked[i] = payloadBuf[i] ^ mask[i & 3];
+    try {
+      this.socket.write(Buffer.concat([header, masked]));
+    } catch (_) {}
+  }
+
+  sendText(str) {
+    this._sendFrame(0x01, Buffer.from(str, "utf8"));
+  }
+
+  _startHeartbeat() {
+    if (this.pingTimer) clearInterval(this.pingTimer);
+    this.pingTimer = setInterval(() => {
+      if (this.closed) return;
+      if (Date.now() - this.lastActivity > 35000) {
+        this.close("stale-heartbeat");
+        return;
+      }
+      this._sendFrame(0x09, Buffer.alloc(0));
+    }, 15000);
+  }
+
+  close(reason) {
+    if (this.closed) return;
+    this.closed = true;
+    if (this.pingTimer) { clearInterval(this.pingTimer); this.pingTimer = null; }
+    try { if (this.socket) this.socket.destroy(); } catch (_) {}
+    try { if (this.rawSocket) this.rawSocket.destroy(); } catch (_) {}
+    this.socket = null;
+    this.rawSocket = null;
+    if (this.onClose) this.onClose(reason || "closed");
+  }
+}
+
+// ==================== REAL-TIME TICKER WEBSOCKET MANAGER ====================
+let binanceWs = null;
+let okxWs = null;
+let binanceReconnectTimer = null;
+let okxReconnectTimer = null;
+let binanceBackoff = 0;
+let okxBackoff = 0;
+let binanceConnected = false;
+let okxConnected = false;
+
+function scheduleTickerEmit(immediate = false) {
+  if (!state.tickerEnabled) return;
+  if (immediate) {
+    if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
+    emitPending = false;
+    flushTickerEmit();
+    return;
+  }
+  emitPending = true;
+  if (emitTimer) return;
+  emitTimer = setTimeout(() => {
+    emitTimer = null;
+    if (emitPending) {
+      emitPending = false;
+      flushTickerEmit();
+    }
+  }, EMIT_THROTTLE_MS);
+}
+
+function flushTickerEmit() {
+  const syms = state.symbols;
+  if (!syms || syms.length === 0) {
+    emit({ type: "ticker", ok: true, source: "none", prices: {}, rawPrices: {}, updatedAt: "" });
+    return;
+  }
+  const now = Date.now();
+  const prices = {};
+  const rawPrices = {};
+  let hasBinance = false;
+  let hasOkx = false;
+  for (const s of syms) {
+    const entry = livePrices[s];
+    if (entry && Number.isFinite(entry.price) && entry.price > 0 && (now - entry.ts < 60000)) {
+      prices[s] = entry.price;
+      rawPrices[s] = entry.raw;
+      if (entry.source === "binance-ws") hasBinance = true;
+      else if (entry.source === "okx-ws") hasOkx = true;
+    }
+  }
+  const ok = Object.keys(prices).length > 0;
+  const source = hasBinance && hasOkx
+    ? "binance+okx ws"
+    : (hasBinance ? "binance ws" : (hasOkx ? "okx ws" : (binanceConnected || okxConnected ? "ws" : "offline")));
+  emit({
+    type: "ticker",
+    ok,
+    source,
+    prices,
+    rawPrices,
+    updatedAt: ok ? hhmm(now) : "",
+  });
+}
+
+function teardownTickerStreams() {
+  if (binanceReconnectTimer) { clearTimeout(binanceReconnectTimer); binanceReconnectTimer = null; }
+  if (okxReconnectTimer) { clearTimeout(okxReconnectTimer); okxReconnectTimer = null; }
+  if (emitTimer) { clearTimeout(emitTimer); emitTimer = null; }
+  emitPending = false;
+  if (binanceWs) { const ws = binanceWs; binanceWs = null; ws.onClose = null; ws.close("reconfigure"); }
+  if (okxWs) { const ws = okxWs; okxWs = null; ws.onClose = null; ws.close("reconfigure"); }
+  binanceConnected = false;
+  okxConnected = false;
+}
+
+function startBinanceWs(myGen) {
+  if (myGen !== configGen || !state.tickerEnabled || state.symbols.length === 0) return;
+  if (binanceWs) { const ws = binanceWs; binanceWs = null; ws.onClose = null; ws.close("restart"); }
+
+  const params = [];
+  for (const s of state.symbols) {
+    const low = s.toLowerCase();
+    params.push(`${low}@aggTrade`, `${low}@miniTicker`);
+  }
+  const ws = new MiniWS({
+    host: "fstream.binance.com",
+    port: 443,
+    path: "/ws",
+    proxyHost: PROXY_HOST,
+    proxyPort: PROXY_PORT,
+    onOpen: () => {
+      if (myGen !== configGen) { ws.close("stale-gen"); return; }
+      binanceConnected = true;
+      binanceBackoff = 0;
+      ws.sendText(JSON.stringify({ method: "SUBSCRIBE", params, id: myGen + 1 }));
+    },
+    onMessage: (text) => {
+      if (myGen !== configGen || !state.tickerEnabled) return;
+      try {
+        const msg = JSON.parse(text);
+        const d = isPlainObject(msg) && isPlainObject(msg.data) ? msg.data : msg;
+        if (!isPlainObject(d) || typeof d.s !== "string") return;
+        const sym = d.s.toUpperCase();
+        // aggTrade uses `p` (trade price), miniTicker uses `c` (close/last price)
+        const rawVal = d.p !== undefined ? d.p : d.c;
+        const raw = typeof rawVal === "string" ? rawVal : String(rawVal || "");
+        const p = Number(raw);
+        if (Number.isFinite(p) && p > 0) {
+          livePrices[sym] = { price: p, raw, source: "binance-ws", ts: Date.now() };
+          scheduleTickerEmit(false);
+        }
+      } catch (_) {}
+    },
+    onClose: () => {
+      binanceConnected = false;
+      if (binanceWs === ws) binanceWs = null;
+      if (myGen !== configGen || !state.tickerEnabled || state.symbols.length === 0) return;
+      // Ensure OKX fallback WS is active while Binance reconnects
+      if (!okxWs && !okxReconnectTimer) startOkxWs(myGen);
+      const delay = Math.min(15000, 1000 * Math.pow(2, binanceBackoff));
+      binanceBackoff = Math.min(4, binanceBackoff + 1);
+      binanceReconnectTimer = setTimeout(() => {
+        binanceReconnectTimer = null;
+        startBinanceWs(myGen);
+      }, delay);
+    },
+  });
+  binanceWs = ws;
+  ws.connect();
+}
+
+function startOkxWs(myGen) {
+  if (myGen !== configGen || !state.tickerEnabled || state.symbols.length === 0) return;
+  if (okxWs) { const ws = okxWs; okxWs = null; ws.onClose = null; ws.close("restart"); }
+
+  const instToSym = new Map();
+  const args = [];
+  for (const sym of state.symbols) {
+    const base = sym.replace(/(USDT|USDC)$/, "");
+    const quote = sym.endsWith("USDC") ? "USDC" : "USDT";
+    const swapId = `${base}-${quote}-SWAP`;
+    instToSym.set(swapId, sym);
+    args.push({ channel: "tickers", instId: swapId });
+  }
+
+  const ws = new MiniWS({
+    host: "ws.okx.com",
+    port: 8443,
+    path: "/ws/v5/public",
+    onOpen: () => {
+      if (myGen !== configGen) { ws.close("stale-gen"); return; }
+      okxConnected = true;
+      okxBackoff = 0;
+      ws.sendText(JSON.stringify({ op: "subscribe", args }));
+    },
+    onMessage: (text) => {
+      if (myGen !== configGen || !state.tickerEnabled) return;
+      try {
+        const msg = JSON.parse(text);
+        if (!isPlainObject(msg) || !Array.isArray(msg.data)) return;
+        for (const row of msg.data) {
+          if (!isPlainObject(row) || typeof row.instId !== "string") continue;
+          const sym = instToSym.get(row.instId);
+          if (!sym) continue;
+          // Prefer fresh Binance price if updated in the last 10s
+          const cur = livePrices[sym];
+          if (cur && cur.source === "binance-ws" && (Date.now() - cur.ts < 10000)) continue;
+          const raw = typeof row.last === "string" ? row.last : String(row.last || "");
+          const p = Number(raw);
+          if (Number.isFinite(p) && p > 0) {
+            livePrices[sym] = { price: p, raw, source: "okx-ws", ts: Date.now() };
+            scheduleTickerEmit(false);
+          }
+        }
+      } catch (_) {}
+    },
+    onClose: () => {
+      okxConnected = false;
+      if (okxWs === ws) okxWs = null;
+      if (myGen !== configGen || !state.tickerEnabled || state.symbols.length === 0) return;
+      // Only keep OKX reconnecting if Binance is down or some symbols lack fresh Binance ticks
+      const needOkx = !binanceConnected || state.symbols.some((s) => {
+        const cur = livePrices[s];
+        return !cur || cur.source !== "binance-ws" || (Date.now() - cur.ts > 15000);
+      });
+      if (!needOkx) return;
+      const delay = Math.min(20000, 2000 * Math.pow(2, okxBackoff));
+      okxBackoff = Math.min(4, okxBackoff + 1);
+      okxReconnectTimer = setTimeout(() => {
+        okxReconnectTimer = null;
+        startOkxWs(myGen);
+      }, delay);
+    },
+  });
+  okxWs = ws;
+  ws.connect();
+}
+
+function startTickerStreams() {
+  teardownTickerStreams();
+  if (!state.tickerEnabled || state.symbols.length === 0) {
+    flushTickerEmit();
+    return;
+  }
+  const myGen = configGen;
+  binanceBackoff = 0;
+  okxBackoff = 0;
+  startBinanceWs(myGen);
+  // Start OKX SWAP WS as backup/fill-in after 3s if any symbol hasn't ticked on Binance yet
+  okxReconnectTimer = setTimeout(() => {
+    okxReconnectTimer = null;
+    if (myGen !== configGen || !state.tickerEnabled) return;
+    const missing = state.symbols.some((s) => {
+      const cur = livePrices[s];
+      return !cur || (Date.now() - cur.ts > 15000);
+    });
+    if (missing || !binanceConnected) startOkxWs(myGen);
+  }, 3000);
+}
+
+// ==================== O(1) KAIROS JSONL MONITOR ====================
 function readTailObjects(filePath, maxItems) {
   let fd;
   try {
@@ -77,7 +528,6 @@ function readTailObjects(filePath, maxItems) {
     const buf = Buffer.allocUnsafe(len);
     const bytesRead = fs.readSync(fd, buf, 0, len, start);
     let sliceBuf = buf.subarray(0, bytesRead);
-    // Drop partial leading line at the BYTE level before UTF-8 decoding (prevents split multi-byte chars)
     if (start > 0) {
       const nlIdx = sliceBuf.indexOf(0x0a);
       sliceBuf = nlIdx >= 0 ? sliceBuf.subarray(nlIdx + 1) : Buffer.alloc(0);
@@ -104,18 +554,6 @@ function readTailObjects(filePath, maxItems) {
       try { fs.closeSync(fd); } catch (_) {}
     }
   }
-}
-
-function hhmm(iso) {
-  if (!iso) return "";
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return "";
-  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
-}
-
-function num(v, fallback = 0) {
-  const n = Number(v);
-  return Number.isFinite(n) ? n : fallback;
 }
 
 let lastKairosPayloadHash = "";
@@ -179,182 +617,11 @@ function pollKairos(force = false) {
     notices,
   };
 
-  // Freshness transitions (QUIET -> OFFLINE) naturally change payload hash even when file mtime didn't change
   const hash = JSON.stringify(payload);
   if (force || hash !== lastKairosPayloadHash) {
     lastKairosPayloadHash = hash;
     emit(payload);
   }
-}
-
-function killActiveChildren() {
-  for (const child of activeChildren) {
-    try { child.kill("SIGTERM"); } catch (_) {}
-  }
-  activeChildren.clear();
-}
-
-function curlJson(url, useProxy) {
-  return new Promise((resolve, reject) => {
-    const args = ["-sS", "--fail", "--max-time", "4", "--compressed"];
-    if (useProxy && PROXY_URL) {
-      args.push("-x", PROXY_URL);
-    }
-    args.push(url);
-    const env = Object.assign({}, process.env);
-    delete env.LD_LIBRARY_PATH;
-    const child = execFile("curl", args, { env, maxBuffer: 2 * 1024 * 1024, timeout: 5500 }, (err, stdout) => {
-      activeChildren.delete(child);
-      if (err) return reject(err);
-      try {
-        resolve(JSON.parse(stdout));
-      } catch (e) {
-        reject(e);
-      }
-    });
-    activeChildren.add(child);
-  });
-}
-
-async function fetchBinancePrices(syms) {
-  const out = {};
-  if (syms.length === 1) {
-    const target = syms[0];
-    const data = await curlJson(
-      `https://fapi.binance.com/fapi/v1/ticker/price?symbol=${encodeURIComponent(target)}`,
-      true
-    );
-    if (isPlainObject(data) && data.symbol === target) {
-      const p = Number(data.price);
-      if (Number.isFinite(p) && p > 0) {
-        out[target] = p;
-        return out;
-      }
-    }
-    return out;
-  }
-  const all = await curlJson("https://fapi.binance.com/fapi/v1/ticker/price", true);
-  if (!Array.isArray(all)) throw new Error("invalid binance array");
-  const want = new Set(syms);
-  for (const row of all) {
-    if (isPlainObject(row) && want.has(row.symbol)) {
-      const p = Number(row.price);
-      if (Number.isFinite(p) && p > 0) out[row.symbol] = p;
-    }
-  }
-  return out;
-}
-
-async function fetchOkxSwapPrices(syms) {
-  const out = {};
-  await Promise.all(syms.map(async (sym) => {
-    const base = sym.replace(/(USDT|USDC)$/, "");
-    const quote = sym.endsWith("USDC") ? "USDC" : "USDT";
-    // Prefer USDT-M SWAP perpetual to match Binance Futures contracts
-    for (const inst of [`${base}-${quote}-SWAP`, `${base}-${quote}`]) {
-      try {
-        const res = await curlJson(
-          `https://www.okx.com/api/v5/market/ticker?instId=${encodeURIComponent(inst)}`,
-          false
-        );
-        const row = isPlainObject(res) && Array.isArray(res.data) ? res.data[0] : null;
-        const p = isPlainObject(row) ? Number(row.last) : NaN;
-        if (Number.isFinite(p) && p > 0) {
-          out[sym] = p;
-          return;
-        }
-      } catch (_) {}
-    }
-  }));
-  return out;
-}
-
-async function pollTicker(force = false) {
-  if (!state.tickerEnabled && !force) return;
-  const syms = state.symbols.slice();
-  if (!syms || syms.length === 0) {
-    emit({ type: "ticker", ok: true, source: "none", prices: {}, updatedAt: "" });
-    return;
-  }
-  if (tickerInFlight) {
-    tickerDirty = true;
-    return;
-  }
-  const myGen = configGen;
-  tickerInFlight = true;
-  tickerDirty = false;
-  try {
-    let prices = {};
-    let usedBinance = false;
-    let usedOkx = false;
-
-    try {
-      prices = await fetchBinancePrices(syms);
-      if (Object.keys(prices).length > 0) usedBinance = true;
-    } catch (_) {
-      prices = {};
-    }
-
-    // Per-symbol fallback ONLY for symbols missing from Binance
-    const missing = syms.filter((s) => !(Number.isFinite(prices[s]) && prices[s] > 0));
-    if (missing.length > 0 && myGen === configGen && state.tickerEnabled) {
-      try {
-        const fb = await fetchOkxSwapPrices(missing);
-        for (const [k, v] of Object.entries(fb)) {
-          if (Number.isFinite(v) && v > 0) {
-            prices[k] = v;
-            usedOkx = true;
-          }
-        }
-      } catch (_) {}
-    }
-
-    // Discard stale response if config changed or ticker was disabled mid-flight
-    if (myGen !== configGen || !state.tickerEnabled) return;
-
-    const hitCount = Object.keys(prices).length;
-    if (hitCount === 0) {
-      throw new Error("no live prices available");
-    }
-
-    tickerBackoff = 0;
-    const source = usedBinance && usedOkx ? "binance+okx" : (usedBinance ? "binance" : "okx");
-    emit({
-      type: "ticker",
-      ok: true,
-      source,
-      prices,
-      updatedAt: hhmm(new Date().toISOString()),
-    });
-  } catch (err) {
-    if (myGen !== configGen || !state.tickerEnabled) return;
-    tickerBackoff = Math.min(4, tickerBackoff + 1);
-    // Do NOT emit cached prices as fresh live prices on total outage
-    emit({
-      type: "ticker",
-      ok: false,
-      source: "offline",
-      prices: {},
-      error: String((err && err.message) || "fetch failed"),
-    });
-  } finally {
-    tickerInFlight = false;
-    if (tickerDirty && state.tickerEnabled) {
-      tickerDirty = false;
-      setImmediate(() => pollTicker(true));
-    } else {
-      tickerDirty = false;
-      scheduleTicker();
-    }
-  }
-}
-
-function scheduleTicker() {
-  if (tickerTimer) clearTimeout(tickerTimer);
-  tickerTimer = null;
-  if (!state.tickerEnabled || state.symbols.length === 0) return;
-  const delay = Math.min(30000, state.tickerIntervalMs * Math.pow(2, tickerBackoff));
-  tickerTimer = setTimeout(() => pollTicker(false), delay);
 }
 
 function scheduleKairos() {
@@ -364,16 +631,27 @@ function scheduleKairos() {
   kairosTimer = setInterval(() => pollKairos(false), state.kairosIntervalMs);
 }
 
-function startPolling() {
-  booted = true;
-  if (bootFallbackTimer) {
-    clearTimeout(bootFallbackTimer);
-    bootFallbackTimer = null;
+// Periodic staleness sweep for ticker prices when WS goes silent > 60s
+const tickerFreshTimer = setInterval(() => {
+  if (!state.tickerEnabled || state.symbols.length === 0) return;
+  const now = Date.now();
+  let staleFound = false;
+  for (const s of state.symbols) {
+    const entry = livePrices[s];
+    if (entry && (now - entry.ts >= 60000)) {
+      delete livePrices[s];
+      staleFound = true;
+    }
   }
+  if (staleFound) flushTickerEmit();
+}, 15000);
+
+function startAll() {
+  booted = true;
+  if (bootFallbackTimer) { clearTimeout(bootFallbackTimer); bootFallbackTimer = null; }
   scheduleKairos();
   if (state.kairosEnabled) pollKairos(true);
-  if (state.tickerEnabled) pollTicker(true);
-  else scheduleTicker();
+  startTickerStreams();
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -384,7 +662,8 @@ rl.on("line", (line) => {
     const msg = JSON.parse(trimmed);
     if (!isPlainObject(msg)) return;
     if (msg.cmd === "config") {
-      configGen += 1;
+      const prevSymsKey = state.symbols.join(",");
+      const prevTicker = state.tickerEnabled;
       if (Array.isArray(msg.symbols)) {
         const clean = [];
         for (const s of msg.symbols) {
@@ -395,26 +674,31 @@ rl.on("line", (line) => {
       }
       if (typeof msg.tickerEnabled === "boolean") state.tickerEnabled = msg.tickerEnabled;
       if (typeof msg.kairosEnabled === "boolean") state.kairosEnabled = msg.kairosEnabled;
-      tickerBackoff = 0;
-      if (!state.tickerEnabled) {
-        tickerDirty = false;
-        if (tickerTimer) { clearTimeout(tickerTimer); tickerTimer = null; }
-        killActiveChildren();
-      }
-      startPolling();
-    } else if (msg.cmd === "refresh") {
-      tickerBackoff = 0;
+
+      const symsChanged = state.symbols.join(",") !== prevSymsKey;
+      const tickerChanged = state.tickerEnabled !== prevTicker;
+      scheduleKairos();
       if (state.kairosEnabled) pollKairos(true);
-      if (state.tickerEnabled) pollTicker(true);
+
+      if (!booted || symsChanged || tickerChanged) {
+        configGen += 1;
+        booted = true;
+        if (bootFallbackTimer) { clearTimeout(bootFallbackTimer); bootFallbackTimer = null; }
+        startTickerStreams();
+      }
+    } else if (msg.cmd === "refresh") {
+      if (state.kairosEnabled) pollKairos(true);
+      configGen += 1;
+      startTickerStreams();
     }
   } catch (_) {}
 });
 
 function shutdown() {
-  if (tickerTimer) clearTimeout(tickerTimer);
   if (kairosTimer) clearInterval(kairosTimer);
   if (bootFallbackTimer) clearTimeout(bootFallbackTimer);
-  killActiveChildren();
+  clearInterval(tickerFreshTimer);
+  teardownTickerStreams();
   process.exit(0);
 }
 
@@ -422,7 +706,6 @@ rl.on("close", shutdown);
 process.on("SIGTERM", shutdown);
 process.on("SIGINT", shutdown);
 
-// Wait briefly for initial config from QML so we don't fetch wrong default symbols first
 bootFallbackTimer = setTimeout(() => {
-  if (!booted) startPolling();
+  if (!booted) startAll();
 }, 300);

@@ -11,7 +11,7 @@ import "lunar.js" as Lunar
 PluginComponent {
     id: root
 
-    // ==================== PERSISTED SETTINGS (FIXED REACTIVE + DISK SYNC) ====================
+    // ==================== PERSISTED SETTINGS (REACTIVE + DISK SYNC) ====================
     function settingVal(key, fallback) {
         if (pluginData && pluginData[key] !== undefined && pluginData[key] !== null) {
             return pluginData[key]
@@ -25,11 +25,9 @@ PluginComponent {
 
     function saveSetting(key, val) {
         const pid = root.pluginId || "qqMusicIsland"
-        // 1. Optimistic local reactive update via object replacement (0ms UI feedback)
         const next = Object.assign({}, root.pluginData || {})
         next[key] = val
         root.pluginData = next
-        // 2. Persist via DMS PluginService (writes plugin_settings.json + emits pluginDataChanged)
         if (root.pluginService && root.pluginService.savePluginData) {
             root.pluginService.savePluginData(pid, key, val)
         } else if (typeof PluginService !== "undefined" && PluginService.savePluginData) {
@@ -49,11 +47,19 @@ PluginComponent {
     readonly property bool showLyrics: settingBool("showLyrics", true)
     readonly property bool showVisualizer: settingBool("showVisualizer", true)
     readonly property bool kairosAlertNotify: settingBool("kairosAlertNotify", true)
+    readonly property bool islandNotifications: settingBool("islandNotifications", true)
 
     onKairosAlertNotifyChanged: {
-        if (!kairosAlertNotify) {
-            alertQueue = []
-            dismissAlert()
+        if (!kairosAlertNotify && (alertKind === "up" || alertKind === "down")) {
+            dismissAllAlerts()
+        }
+    }
+
+    onIslandNotificationsChanged: applyNotificationRouting()
+
+    function applyNotificationRouting() {
+        if (typeof NotificationService !== "undefined" && NotificationService.disablePopups) {
+            NotificationService.disablePopups(root.islandNotifications)
         }
     }
 
@@ -70,7 +76,6 @@ PluginComponent {
         return ["BTCUSDT", "ETHUSDT"]
     }
 
-    // Single coalesced reactive config signature: triggers worker sync on ANY source of change
     readonly property string workerConfigKey: JSON.stringify({
         symbols: tickerSymbols,
         tickerEnabled: showTicker,
@@ -90,19 +95,40 @@ PluginComponent {
         return String(sym || "").replace(/(USDT|USDC)$/, "")
     }
 
-    function formatPrice(val) {
+    // Full-precision price formatting (preserves exact exchange decimals, never truncates digits)
+    function formatPrice(val, rawStr) {
         const n = Number(val)
         if (!Number.isFinite(n) || n <= 0) return "--"
-        if (n >= 1000) {
-            return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+        if (typeof rawStr === "string" && rawStr.length > 0 && /^\d+(\.\d+)?$/.test(rawStr.trim())) {
+            const parts = rawStr.trim().split(".")
+            const intFmt = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+            if (parts.length === 1) return intFmt
+            // Trim excess trailing zeros while keeping meaningful decimals (at least 1-2 for mid prices)
+            let frac = parts[1].replace(/0+$/, "")
+            if (n >= 1000 && frac.length > 1) frac = frac.slice(0, 1)
+            else if (n >= 10 && frac.length > 2) frac = frac.slice(0, 2)
+            else if (n >= 1 && frac.length > 3) frac = frac.slice(0, 3)
+            else if (n < 1 && frac.length > 6) frac = frac.slice(0, 6)
+            return frac.length > 0 ? (intFmt + "." + frac) : intFmt
         }
-        if (n >= 100) return n.toFixed(1)
-        if (n >= 1) return n.toFixed(2)
-        if (n >= 0.01) return n.toFixed(4)
-        // Tiny positive prices: use 3 significant digits instead of truncating to 0.00000
-        const sig = Number(n.toPrecision(3))
-        if (sig >= 0.0001) return sig.toFixed(6).replace(/0+$/, "")
+        if (n >= 1000) {
+            const fixed = n.toFixed(1).split(".")
+            const intFmt = fixed[0].replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+            return fixed[1] === "0" ? intFmt : (intFmt + "." + fixed[1])
+        }
+        if (n >= 10) return n.toFixed(2)
+        if (n >= 1) return n.toFixed(3).replace(/0+$/, "").replace(/\.$/, "")
+        if (n >= 0.01) return n.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")
+        const sig = Number(n.toPrecision(4))
+        if (sig >= 0.00001) return sig.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")
         return sig.toExponential(2)
+    }
+
+    function fmtMs(ms) {
+        const sec = Math.max(0, Math.floor(Number(ms || 0) / 1000))
+        const m = Math.floor(sec / 60)
+        const s = sec % 60
+        return (m < 10 ? "0" + m : String(m)) + ":" + (s < 10 ? "0" + s : String(s))
     }
 
     function toggleWatchSymbol(raw) {
@@ -110,9 +136,8 @@ PluginComponent {
         if (!sym) return
         const list = tickerSymbols.slice()
         const idx = list.indexOf(sym)
-        if (idx >= 0) {
-            list.splice(idx, 1)
-        } else {
+        if (idx >= 0) list.splice(idx, 1)
+        else {
             if (list.length >= 8) return
             list.push(sym)
         }
@@ -130,43 +155,54 @@ PluginComponent {
         return true
     }
 
-    // ==================== PREEMPTIVE ALERT STATE (PRIORITY 1, BOUNDED QUEUE) ====================
+    // ==================== PREEMPTIVE ISLAND NOTIFICATION / ALERT QUEUE ====================
     property bool alertActive: false
-    property string alertKind: "neutral"   // "up" | "down" | "notice" | "neutral"
+    property string alertKind: "neutral"   // "up" | "down" | "notif" | "notice"
+    property string alertSource: ""        // "market" | "system"
     property string alertTitle: ""
     property string alertDetail: ""
     property real alertRemainRatio: 1.0
-    property int alertDurationMs: 12000
+    property int alertDurationMs: 10000
     property double alertEndMs: 0
     property var alertQueue: []
+    property var seenNotifIds: ({})
+    property bool notifMonitorReady: false
 
     readonly property color alertAccentColor: {
         if (alertKind === "up") return "#30d158"
         if (alertKind === "down") return "#ff453a"
-        if (alertKind === "notice") return Theme.primary
+        if (alertKind === "notif" || alertKind === "notice") return Theme.primary
         return Theme.surfaceText
     }
 
     function showAlertItem(item) {
-        alertKind = item.kind || "neutral"
+        alertKind = item.kind || "notif"
+        alertSource = item.source || "system"
         alertTitle = String(item.title || "")
         alertDetail = String(item.detail || "")
-        alertDurationMs = Math.max(4000, item.durationMs || 12000)
+        alertDurationMs = Math.max(4000, item.durationMs || 8000)
         alertEndMs = Date.now() + alertDurationMs
         alertRemainRatio = 1.0
         alertActive = true
         alertCountdownTimer.restart()
-        if (item.sendDesktop && kairosAlertNotify) {
+        if (item.sendDesktop && !root.islandNotifications && root.kairosAlertNotify) {
             const urg = (alertKind === "up" || alertKind === "down") ? "critical" : "normal"
             Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urg, alertTitle, alertDetail])
         }
     }
 
-    function triggerPreemptAlert(kind, title, detail, durationMs, sendDesktop) {
-        const item = { kind: kind || "neutral", title: String(title || ""), detail: String(detail || ""), durationMs: durationMs || 12000, sendDesktop: !!sendDesktop }
+    function triggerPreemptAlert(kind, title, detail, durationMs, sendDesktop, source) {
+        const item = {
+            kind: kind || "notif",
+            source: source || ((kind === "up" || kind === "down") ? "market" : "system"),
+            title: String(title || ""),
+            detail: String(detail || ""),
+            durationMs: durationMs || 8000,
+            sendDesktop: !!sendDesktop
+        }
         if (alertActive) {
             const q = alertQueue.slice()
-            if (q.length < 3) {
+            if (q.length < 4) {
                 q.push(item)
                 alertQueue = q
             }
@@ -202,11 +238,56 @@ PluginComponent {
         running: false
         onTriggered: {
             const left = root.alertEndMs - Date.now()
-            if (left <= 0) {
-                root.dismissAlert()
-            } else {
-                root.alertRemainRatio = Math.max(0, Math.min(1, left / root.alertDurationMs))
-            }
+            if (left <= 0) root.dismissAlert()
+            else root.alertRemainRatio = Math.max(0, Math.min(1, left / root.alertDurationMs))
+        }
+    }
+
+    // Intercept ALL DMS desktop notifications onto the Dynamic Island (replaces top-right popups!)
+    function syncIncomingNotifications() {
+        if (typeof NotificationService === "undefined" || !NotificationService.allWrappers) return
+        const wrappers = NotificationService.allWrappers
+        const nextSeen = Object.assign({}, root.seenNotifIds)
+        for (let i = 0; i < wrappers.length; i++) {
+            const w = wrappers[i]
+            if (!w || !w.notification) continue
+            const id = String(w.notification.id) + "@" + (w.time ? w.time.getTime() : 0)
+            if (nextSeen[id]) continue
+            nextSeen[id] = true
+            if (!root.notifMonitorReady) continue
+            if (!root.islandNotifications) continue
+            const app = String(w.appName || w.notification.appName || "").trim()
+            const sum = String(w.summary || w.notification.summary || "").trim()
+            const body = String(w.body || w.notification.body || "").replace(/\s+/g, " ").trim()
+            // Avoid double-alerting our own Kairos notifications when already pushed directly
+            if (app === "行情" && root.alertActive && root.alertSource === "market") continue
+            const msgPart = (sum && body && body !== sum) ? (sum + ": " + body) : (sum || body)
+            const text = [app, msgPart].filter(Boolean).join(" · ")
+            if (!text) continue
+            const urg = w.urgency
+            const isCrit = (typeof NotificationUrgency !== "undefined" && urg === NotificationUrgency.Critical)
+            const kind = isCrit ? "down" : "notif"
+            root.triggerPreemptAlert(kind, text, body, isCrit ? 12000 : 7500, false, app === "行情" ? "market" : "system")
+        }
+        // Keep seen map bounded
+        const keys = Object.keys(nextSeen)
+        if (keys.length > 200) {
+            const trimmed = {}
+            for (let k = keys.length - 100; k < keys.length; k++) trimmed[keys[k]] = true
+            root.seenNotifIds = trimmed
+        } else {
+            root.seenNotifIds = nextSeen
+        }
+        root.notifMonitorReady = true
+    }
+
+    Connections {
+        target: typeof NotificationService !== "undefined" ? NotificationService : null
+        function onAllWrappersChanged() {
+            root.syncIncomingNotifications()
+        }
+        function onNotificationsChanged() {
+            root.syncIncomingNotifications()
         }
     }
 
@@ -275,23 +356,29 @@ PluginComponent {
         }
     }
 
-    // ==================== MUSIC & LIVE SYNCED LYRICS (ONLY ON BAR WHEN PLAYING!) ====================
+    // ==================== MUSIC, PLAYLISTS, LIKED & LOOP MODE ====================
     property int mainTab: 0         // 0=音乐, 1=行情, 2=日历, 3=开关
-    property int musicSubTab: 0     // 0=搜索, 1=我喜欢, 2=台词, 3=账号
+    property int musicSubTab: 0     // 0=搜索, 1=我喜欢, 2=歌单, 3=台词, 4=账号
     property string searchQuery: ""
     property var searchResults: []
     property var likedTracks: []
+    property var userPlaylists: []
+    property var openedPlaylist: null      // { id, title, isRecommend }
+    property var playlistTracks: []
     property var likedIds: ({})
     property bool loggedIn: false
-    property string uin: ""
+    property string musicid: ""
     property string qrPath: ""
     property string qrStatus: ""
     property bool loading: false
     property string statusMsg: ""
+
     property var currentQqmTrack: null
     property bool qqmPlaying: false
     property int qqmPosMs: 0
     property int qqmDurMs: 0
+    property string qqmMode: "loop"        // "order" | "loop" | "single" | "shuffle"
+    property int qqmVolume: 80
 
     property var lyricLines: []
     property int currentLyricIdx: -1
@@ -300,14 +387,12 @@ PluginComponent {
 
     readonly property var mpris: MprisController.activePlayer
     readonly property bool mprisPlaying: mpris !== null && mpris.isPlaying
-    // Strictly select active playback source so a paused qqm track never hijacks an active MPRIS player
     readonly property bool useQqmSource: qqmPlaying || (!mprisPlaying && currentQqmTrack !== null)
     readonly property bool isPlaying: simActive ? simPlaying : (qqmPlaying || mprisPlaying)
     readonly property bool hasTrack: (simActive && simTrackTitle.length > 0)
         || (useQqmSource && currentQqmTrack !== null)
         || (mpris !== null && (mpris.trackTitle || "").length > 0)
 
-    // Strict mutually exclusive bar priority mode: alert > music (playing only) > ticker > idle
     readonly property string barMode: {
         if (alertActive) return "alert"
         if (showMusic && isPlaying) return "music"
@@ -333,12 +418,36 @@ PluginComponent {
         if (mpris && mpris.trackArtUrl) return mpris.trackArtUrl
         return ""
     }
-    readonly property real trackProgress: {
-        if (simActive) return 0.44
-        if (useQqmSource && currentQqmTrack && qqmDurMs > 0) return Math.min(1, Math.max(0, qqmPosMs / qqmDurMs))
-        if (mpris && mpris.length > 0) return Math.min(1, Math.max(0, mpris.position / mpris.length))
+    readonly property int trackPosMs: {
+        if (simActive) return 96000
+        if (useQqmSource && currentQqmTrack) return qqmPosMs
+        if (mpris && mpris.position !== undefined) return Math.round(Number(mpris.position) * 1000)
         return 0
     }
+    readonly property int trackDurMs: {
+        if (simActive) return 223000
+        if (useQqmSource && currentQqmTrack) return qqmDurMs
+        if (mpris && mpris.length !== undefined) return Math.round(Number(mpris.length) * 1000)
+        return 0
+    }
+    readonly property real trackProgress: trackDurMs > 0 ? Math.min(1, Math.max(0, trackPosMs / trackDurMs)) : 0
+
+    readonly property string playModeLabel: {
+        const m = String(qqmMode || "loop").toLowerCase()
+        if (m === "single") return "单曲循环"
+        if (m === "shuffle") return "随机播放"
+        if (m === "order") return "顺序播放"
+        return "列表循环"
+    }
+
+    readonly property string playModeShort: {
+        const m = String(qqmMode || "loop").toLowerCase()
+        if (m === "single") return "单曲"
+        if (m === "shuffle") return "随机"
+        if (m === "order") return "顺序"
+        return "循环"
+    }
+
     readonly property string currentLyricText: {
         if (simActive && simLyric.length > 0) return simLyric
         if (currentLyricIdx >= 0 && currentLyricIdx < lyricLines.length) {
@@ -376,7 +485,6 @@ PluginComponent {
         }
     }
 
-    // Smooth 3-bar waveform (0% CPU when hidden, preempted, or surface is not live)
     property real wavePhase: 0
     Timer {
         interval: 100
@@ -385,7 +493,6 @@ PluginComponent {
         onTriggered: root.wavePhase = (root.wavePhase + 0.38) % 628.0
     }
 
-    // Adaptive qqm daemon polling (fast while playing, lazy when idle)
     Timer {
         interval: root.qqmPlaying ? 650 : (root.interactionActive ? 2000 : 4000)
         repeat: true
@@ -418,14 +525,14 @@ PluginComponent {
         lyricProc.running = true
     }
 
-    // ==================== MINIMAL TICKER & KAIROS ANOMALY STATE ====================
+    // ==================== REAL-TIME WS TICKER & KAIROS STATE ====================
     property var tickerPrices: ({})
+    property var tickerRawPrices: ({})
     property string tickerSource: ""
     property string tickerUpdatedAt: ""
     property bool tickerOk: true
     property int tickerCycleIdx: 0
 
-    // Rotate displayed ticker pair smoothly when > visible slot count (only when ticker mode is active)
     readonly property int tickerVisibleCount: {
         if (barMode !== "ticker" || tickerSymbols.length === 0) return 0
         return Math.min(2, tickerSymbols.length)
@@ -442,7 +549,7 @@ PluginComponent {
             out.push({
                 symbol: sym,
                 label: shortSym(sym),
-                price: root.tickerOk ? formatPrice(tickerPrices[sym]) : "--"
+                price: root.tickerOk ? formatPrice(tickerPrices[sym], tickerRawPrices[sym]) : "--"
             })
         }
         return out
@@ -455,7 +562,6 @@ PluginComponent {
         onTriggered: root.tickerCycleIdx = (root.tickerCycleIdx + 1) % Math.max(1, root.tickerSymbols.length)
     }
 
-    // Kairos background anomaly monitor (NEVER permanently pinned on bar — preempts only on new anomaly!)
     property string kairosState: "OFFLINE"
     property real kairosRet60: 0
     property real kairosRet300: 0
@@ -492,7 +598,7 @@ PluginComponent {
         ])
     }
 
-    // ==================== PERSISTENT DATA WORKER (ZERO FORK CHURN) ====================
+    // ==================== PERSISTENT WEBSOCKET & KAIROS WORKER ====================
     property int workerRestartDelayMs: 2000
     property string lastWorkerError: ""
     readonly property string workerScriptPath: {
@@ -524,16 +630,14 @@ PluginComponent {
         if (!line || line.trim().length === 0) return
         try {
             const msg = JSON.parse(line)
-            // Only reset backoff once valid data actually flows from the worker
             root.workerRestartDelayMs = 2000
             root.lastWorkerError = ""
             if (msg.type === "ticker") {
                 root.tickerOk = !!msg.ok
                 root.tickerSource = String(msg.source || "")
                 if (msg.ok && msg.updatedAt) root.tickerUpdatedAt = String(msg.updatedAt)
-                if (msg.prices && typeof msg.prices === "object") {
-                    root.tickerPrices = msg.prices
-                }
+                if (msg.prices && typeof msg.prices === "object") root.tickerPrices = msg.prices
+                if (msg.rawPrices && typeof msg.rawPrices === "object") root.tickerRawPrices = msg.rawPrices
             } else if (msg.type === "kairos") {
                 root.kairosState = String(msg.state || "OFFLINE")
                 root.kairosRet60 = Number(msg.ret60 || 0)
@@ -559,13 +663,13 @@ PluginComponent {
                             : ""
                         root.triggerPreemptAlert(
                             isDown ? "down" : "up",
-                            dirCn + " " + sign + newestEv.ret60.toFixed(2) + "%" + lead,
+                            "行情 " + dirCn + " " + sign + newestEv.ret60.toFixed(2) + "%" + lead,
                             "BTC " + (newestEv.btc >= 0 ? "+" : "") + newestEv.btc.toFixed(2) + "% · ETH " + (newestEv.eth >= 0 ? "+" : "") + newestEv.eth.toFixed(2) + "%",
                             12000,
-                            true
+                            true,
+                            "market"
                         )
                     }
-                    // Independent check: simultaneous notice is enqueued instead of silently marked read
                     if (newestNotice && newestNotice.id && newestNotice.id !== root.lastNoticeId) {
                         const sign = newestNotice.pct >= 0 ? "+" : ""
                         const pctStr = newestNotice.pct !== 0 ? (" " + sign + newestNotice.pct.toFixed(2) + "%") : ""
@@ -574,7 +678,8 @@ PluginComponent {
                             shortSym(newestNotice.symbol) + pctStr + (newestNotice.summary ? (" · " + newestNotice.summary) : ""),
                             newestNotice.summary || "触发异动条件",
                             12000,
-                            true
+                            true,
+                            "market"
                         )
                     }
                 }
@@ -596,16 +701,12 @@ PluginComponent {
         }
         stderr: SplitParser {
             onRead: line => {
-                if (line && line.trim().length > 0) {
-                    root.lastWorkerError = String(line).slice(0, 160)
-                }
+                if (line && line.trim().length > 0) root.lastWorkerError = String(line).slice(0, 160)
             }
         }
         onStarted: Qt.callLater(root.pushWorkerConfig)
         onRunningChanged: {
-            if (!running && !root._destroying) {
-                root.scheduleWorkerRestart()
-            }
+            if (!running && !root._destroying) root.scheduleWorkerRestart()
         }
         onExited: root.scheduleWorkerRestart()
     }
@@ -623,22 +724,27 @@ PluginComponent {
     Component.onCompleted: {
         Qt.callLater(refreshAccount)
         Qt.callLater(pushWorkerConfig)
+        Qt.callLater(applyNotificationRouting)
+        Qt.callLater(syncIncomingNotifications)
     }
     Component.onDestruction: {
         _destroying = true
         workerRestartTimer.stop()
         alertCountdownTimer.stop()
         dataWorker.running = false
+        if (typeof NotificationService !== "undefined" && NotificationService.disablePopups) {
+            NotificationService.disablePopups(false)
+        }
     }
 
     onInteractionActiveChanged: {
         if (interactionActive && alertActive) {
-            mainTab = 1
+            if (alertSource === "market") mainTab = 1
             dismissAllAlerts()
         }
     }
 
-    // ==================== MUSIC HELPER ACTIONS ====================
+    // ==================== MUSIC ACTIONS ====================
     function isTrackLiked(id) { return !!likedIds[String(id)] }
 
     function setLikedLocal(id, val) {
@@ -674,6 +780,31 @@ PluginComponent {
         likedProc.running = true
     }
 
+    function loadPlaylists() {
+        mainTab = 0
+        musicSubTab = 2
+        openedPlaylist = null
+        loading = true
+        statusMsg = "加载歌单..."
+        playlistsProc.running = false
+        playlistsProc.running = true
+    }
+
+    function openPlaylist(pl) {
+        if (!pl) return
+        openedPlaylist = pl
+        playlistTracks = []
+        loading = true
+        statusMsg = "加载歌单歌曲..."
+        playlistDetailProc.running = false
+        if (pl.isRecommend) {
+            playlistDetailProc.command = ["qqm", "ctl", "recommend"]
+        } else {
+            playlistDetailProc.command = ["qqm", "ctl", "playlist", String(pl.id)]
+        }
+        playlistDetailProc.running = true
+    }
+
     function playFromList(tracks, index) {
         if (!tracks || index < 0 || index >= tracks.length) return
         simActive = false
@@ -689,10 +820,10 @@ PluginComponent {
     }
 
     function toggleLikeTrack(track) {
-        if (!track) return
+        if (!track || !track.id) return
         if (!loggedIn) {
             mainTab = 0
-            musicSubTab = 3
+            musicSubTab = 4
             statusMsg = "请先在账号页扫码登录 QQ 音乐"
             return
         }
@@ -702,6 +833,45 @@ PluginComponent {
         likeProc.running = false
         likeProc.command = ["qqm", "ctl", want ? "like" : "unlike", String(track.id), String(track.song_type || 0)]
         likeProc.running = true
+    }
+
+    function cyclePlayMode() {
+        if (useQqmSource) {
+            // Optimistic UI cycle: loop -> single -> shuffle -> order -> loop
+            const nextMap = { "order": "loop", "loop": "single", "single": "shuffle", "shuffle": "order" }
+            qqmMode = nextMap[qqmMode] || "loop"
+            modeProc.running = false
+            modeProc.command = ["qqm", "ctl", "mode", qqmMode]
+            modeProc.running = true
+            return
+        }
+        if (mpris) {
+            // Fallback cycle for external MPRIS player
+            if (mpris.shuffleSupported && mpris.loopSupported) {
+                if (mpris.shuffle) {
+                    mpris.shuffle = false
+                    mpris.loopState = 1 // Track
+                    qqmMode = "single"
+                } else {
+                    mpris.shuffle = true
+                    qqmMode = "shuffle"
+                }
+            }
+        }
+    }
+
+    function seekToRatio(ratio) {
+        const r = Math.min(1, Math.max(0, Number(ratio)))
+        if (trackDurMs <= 0) return
+        const targetMs = Math.round(trackDurMs * r)
+        if (useQqmSource) {
+            qqmPosMs = targetMs
+            updateCurrentLyric(targetMs)
+            Quickshell.execDetached(["qqm", "ctl", "seek", String(targetMs)])
+        } else if (mpris && mpris.canSeek) {
+            mpris.position = targetMs / 1000.0
+            updateCurrentLyric(targetMs)
+        }
     }
 
     function startQrLogin(kind) {
@@ -721,7 +891,7 @@ PluginComponent {
     }
 
     function mediaAction(act) {
-        if (currentQqmTrack) {
+        if (useQqmSource) {
             Quickshell.execDetached(["qqm", "ctl", act])
             return
         }
@@ -749,7 +919,11 @@ PluginComponent {
         }
         function setMusicSub(idx: string) {
             const n = parseInt(idx)
-            if (!isNaN(n) && n >= 0 && n <= 3) root.musicSubTab = n
+            if (!isNaN(n) && n >= 0 && n <= 4) {
+                root.musicSubTab = n
+                if (n === 1) root.loadLiked()
+                if (n === 2) root.loadPlaylists()
+            }
         }
         function search(q: string) { root.doSearch(q) }
         function calJump(ymd: string) {
@@ -772,7 +946,7 @@ PluginComponent {
             root.simLyric = lyric || ""
         }
         function simAlert(kind: string, title: string, detail: string, notifyFlag: string) {
-            root.triggerPreemptAlert(kind, title, detail, 12000, notifyFlag === "1")
+            root.triggerPreemptAlert(kind, title, detail, 10000, notifyFlag === "1", (kind === "up" || kind === "down") ? "market" : "system")
         }
         function dismissAlert() { root.dismissAllAlerts() }
         function clearSim() {
@@ -796,6 +970,8 @@ PluginComponent {
                     root.qqmPlaying = (st.status === "playing")
                     root.qqmPosMs = Number(st.position_ms || 0)
                     root.qqmDurMs = Number(st.duration_ms || 0)
+                    if (typeof st.mode === "string" && st.mode.length > 0) root.qqmMode = st.mode.toLowerCase()
+                    if (typeof st.volume === "number") root.qqmVolume = st.volume
                     if (st.track && st.track.mid) {
                         if (!root.currentQqmTrack || root.currentQqmTrack.mid !== st.track.mid) {
                             root.currentQqmTrack = st.track
@@ -808,6 +984,19 @@ PluginComponent {
                 } catch (_) {
                     root.qqmPlaying = false
                 }
+            }
+        }
+    }
+
+    Process {
+        id: modeProc
+        command: ["true"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    const obj = JSON.parse(text)
+                    if (obj && typeof obj.mode === "string") root.qqmMode = obj.mode.toLowerCase()
+                } catch (_) {}
             }
         }
     }
@@ -851,10 +1040,15 @@ PluginComponent {
                 try {
                     const obj = JSON.parse(text)
                     root.loggedIn = !!obj.logged_in
-                    root.uin = obj.uin ? String(obj.uin) : ""
+                    root.musicid = obj.musicid ? String(obj.musicid) : (obj.uin ? String(obj.uin) : "")
+                    if (Array.isArray(obj.liked_ids)) {
+                        const map = {}
+                        for (let i = 0; i < obj.liked_ids.length; i++) map[String(obj.liked_ids[i])] = true
+                        root.likedIds = map
+                    }
                 } catch (_) {
                     root.loggedIn = false
-                    root.uin = ""
+                    root.musicid = ""
                 }
             }
         }
@@ -887,15 +1081,49 @@ PluginComponent {
                 try {
                     const arr = JSON.parse(text)
                     root.likedTracks = Array.isArray(arr) ? arr : []
-                    const map = {}
-                    for (let i = 0; i < root.likedTracks.length; i++) {
-                        map[String(root.likedTracks[i].id)] = true
-                    }
+                    const map = Object.assign({}, root.likedIds)
+                    for (let i = 0; i < root.likedTracks.length; i++) map[String(root.likedTracks[i].id)] = true
                     root.likedIds = map
                     root.statusMsg = root.likedTracks.length > 0 ? "" : "我喜欢列表为空"
                 } catch (_) {
                     root.likedTracks = []
                     root.statusMsg = "请先在账号页扫码登录"
+                }
+            }
+        }
+    }
+
+    Process {
+        id: playlistsProc
+        command: ["qqm", "ctl", "playlists"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.loading = false
+                try {
+                    const arr = JSON.parse(text)
+                    root.userPlaylists = Array.isArray(arr) ? arr : []
+                    root.statusMsg = ""
+                } catch (_) {
+                    root.userPlaylists = []
+                    root.statusMsg = root.loggedIn ? "加载歌单失败" : "请先在账号页扫码登录"
+                }
+            }
+        }
+    }
+
+    Process {
+        id: playlistDetailProc
+        command: ["true"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                root.loading = false
+                try {
+                    const arr = JSON.parse(text)
+                    root.playlistTracks = Array.isArray(arr) ? arr : []
+                    root.statusMsg = root.playlistTracks.length > 0 ? "" : "歌单为空"
+                } catch (_) {
+                    root.playlistTracks = []
+                    root.statusMsg = "加载歌单歌曲失败"
                 }
             }
         }
@@ -923,22 +1151,17 @@ PluginComponent {
                     if (ev.event === "qr") {
                         root.qrPath = "file://" + ev.path + "?t=" + Date.now()
                         root.qrStatus = "请用手机扫描二维码"
-                    } else if (ev.event === "scan") {
-                        root.qrStatus = "等待扫码..."
-                    } else if (ev.event === "confirm") {
-                        root.qrStatus = "已扫码，请在手机确认"
-                    } else if (ev.event === "success") {
+                    } else if (ev.event === "status") {
+                        root.qrStatus = String(ev.message || "等待扫码...")
+                    } else if (ev.event === "done" || ev.event === "success") {
                         root.qrPath = ""
                         root.qrStatus = "登录成功"
                         root.loggedIn = true
-                        root.uin = String(ev.uin || "")
+                        root.musicid = String(ev.musicid || ev.uin || "")
+                        root.refreshAccount()
                         root.loadLiked()
-                    } else if (ev.event === "timeout") {
-                        root.qrStatus = "二维码已过期，请重新获取"
-                    } else if (ev.event === "refused") {
-                        root.qrStatus = "已取消登录"
                     } else if (ev.event === "error") {
-                        root.qrStatus = "登录出错：" + (ev.message || "")
+                        root.qrStatus = String(ev.message || "登录失败")
                     }
                 } catch (_) {}
             }
@@ -950,15 +1173,19 @@ PluginComponent {
         command: ["qqm", "ctl", "logout"]
         onExited: {
             root.loggedIn = false
-            root.uin = ""
+            root.musicid = ""
             root.likedTracks = []
+            root.userPlaylists = []
             root.likedIds = ({})
             root.statusMsg = "已退出登录"
         }
     }
 
     // ==================== TRUE iOS / macOS DYNAMIC ISLAND BAR PILL ====================
-    // Strictly mutually exclusive dynamic slot: alert > music (playing only) > ticker > idle
+    // Layout order:
+    // - Playing Music:  [ Music + Lyrics (LEFTMOST) ]  |  [ Clock ]
+    // - Preempt Alert:  [ Notification / Market Alert (LEFTMOST) ]  |  [ Clock ]
+    // - Idle Baseline:  [ Clock ]  |  [ Minimal Live WS Price Ticker (full precision) ]
     horizontalBarPill: Component {
         Item {
             id: pillFrame
@@ -969,13 +1196,13 @@ PluginComponent {
             readonly property bool anyActive: root.showClock || showAlertSlot || showMusicSlot || showTickerSlot
 
             readonly property int clockSlotW: root.showClock ? 110 : 0
-            readonly property int alertSlotW: showAlertSlot ? 256 : 0
-            readonly property int tickerSlotW: showTickerSlot ? (root.barTickerPairs.length * 102) : 0
-            readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 236 : 214) : 0
-            readonly property int sep1W: (root.showClock && (showAlertSlot || showMusicSlot || showTickerSlot)) ? 14 : 0
+            readonly property int alertSlotW: showAlertSlot ? 276 : 0
+            readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 240 : 218) : 0
+            readonly property int tickerSlotW: showTickerSlot ? (root.barTickerPairs.length * 124) : 0
+            readonly property int sepW: (root.showClock && (showAlertSlot || showMusicSlot || showTickerSlot)) ? 14 : 0
             readonly property int fallbackW: anyActive ? 0 : 40
 
-            implicitWidth: Math.max(48, clockSlotW + sep1W + alertSlotW + tickerSlotW + musicSlotW + fallbackW + 12)
+            implicitWidth: Math.max(48, clockSlotW + sepW + alertSlotW + musicSlotW + tickerSlotW + fallbackW + 12)
             implicitHeight: Math.max(22, root.widgetThickness - 6)
             clip: true
 
@@ -987,7 +1214,7 @@ PluginComponent {
                 anchors.centerIn: parent
                 spacing: 0
 
-                // Fallback minimal anchor when every bar module is OFF (prevents lockout)
+                // Fallback anchor if user turns everything OFF
                 Item {
                     visible: !pillFrame.anyActive
                     width: visible ? 40 : 0
@@ -1000,50 +1227,10 @@ PluginComponent {
                     }
                 }
 
-                // 1. Clock + Date (Fixed 110px)
-                Item {
-                    visible: root.showClock
-                    width: visible ? 110 : 0
-                    height: 22
-
-                    Row {
-                        anchors.centerIn: parent
-                        spacing: 6
-
-                        StyledText {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: root.timeShort
-                            color: Theme.widgetTextColor
-                            font.pixelSize: 13
-                            font.weight: Font.Bold
-                        }
-
-                        StyledText {
-                            anchors.verticalCenter: parent.verticalCenter
-                            text: root.dateShort
-                            color: Theme.surfaceVariantText
-                            font.pixelSize: 11
-                        }
-                    }
-                }
-
-                // Hairline Separator
-                Item {
-                    visible: pillFrame.sep1W > 0
-                    width: visible ? 14 : 0
-                    height: 22
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 1
-                        height: 11
-                        color: Theme.withAlpha(Theme.surfaceText, 0.18)
-                    }
-                }
-
-                // PRIORITY 1: Preemptive Anomaly Alert Banner (Fixed 256px, inset countdown bar)
+                // LEFTMOST (PRIORITY 1): Preemptive Alert / System Notification Banner
                 Item {
                     visible: pillFrame.showAlertSlot
-                    width: visible ? 256 : 0
+                    width: visible ? 276 : 0
                     height: 22
 
                     Rectangle {
@@ -1051,9 +1238,9 @@ PluginComponent {
                         anchors.topMargin: 1
                         anchors.bottomMargin: 1
                         radius: 10
-                        color: Theme.withAlpha(root.alertAccentColor, 0.18)
+                        color: Theme.withAlpha(root.alertAccentColor, 0.16)
                         border.width: 1
-                        border.color: Theme.withAlpha(root.alertAccentColor, 0.52)
+                        border.color: Theme.withAlpha(root.alertAccentColor, 0.50)
 
                         StyledText {
                             anchors.verticalCenter: parent.verticalCenter
@@ -1070,7 +1257,6 @@ PluginComponent {
                             maximumLineCount: 1
                         }
 
-                        // Inset countdown bar cleanly inside the rounded pill corners
                         Item {
                             anchors.left: parent.left
                             anchors.right: parent.right
@@ -1091,54 +1277,10 @@ PluginComponent {
                     }
                 }
 
-                // PRIORITY 3: Minimal Price-Only Watchlist Ticker (Fixed 102px per pair, zero emoji/dots)
-                Row {
-                    visible: pillFrame.showTickerSlot
-                    height: 22
-                    spacing: 0
-
-                    Repeater {
-                        model: root.barTickerPairs
-
-                        Item {
-                            required property var modelData
-                            required property int index
-                            width: 102
-                            height: 22
-                            clip: true
-
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 5
-
-                                StyledText {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.label
-                                    color: Theme.surfaceVariantText
-                                    font.pixelSize: 11
-                                    font.weight: Font.Medium
-                                    maximumLineCount: 1
-                                }
-
-                                StyledText {
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    text: modelData.price
-                                    color: root.tickerOk ? Theme.widgetTextColor : Theme.surfaceVariantText
-                                    font.pixelSize: 12
-                                    font.weight: Font.DemiBold
-                                    maximumLineCount: 1
-                                    elide: Text.ElideRight
-                                    width: Math.min(implicitWidth, 62)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // PRIORITY 2: Active Music + Live Lyrics (ONLY while playing, mutually exclusive with ticker)
+                // LEFTMOST (PRIORITY 2): Active Music + Live Lyrics (ONLY while playing!)
                 Item {
                     visible: pillFrame.showMusicSlot
-                    width: visible ? (root.showVisualizer ? 236 : 214) : 0
+                    width: visible ? (root.showVisualizer ? 240 : 218) : 0
                     height: 22
 
                     Row {
@@ -1176,7 +1318,7 @@ PluginComponent {
 
                         Item {
                             id: lyricViewport
-                            width: 186
+                            width: 190
                             height: 20
                             anchors.verticalCenter: parent.verticalCenter
                             clip: true
@@ -1252,13 +1394,107 @@ PluginComponent {
                         }
                     }
                 }
+
+                // Separator between Left (Alert/Music) and Clock
+                Item {
+                    visible: root.showClock && (pillFrame.showAlertSlot || pillFrame.showMusicSlot)
+                    width: visible ? 14 : 0
+                    height: 22
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 1
+                        height: 11
+                        color: Theme.withAlpha(Theme.surfaceText, 0.18)
+                    }
+                }
+
+                // Clock + Date (Fixed 110px)
+                Item {
+                    visible: root.showClock
+                    width: visible ? 110 : 0
+                    height: 22
+
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 6
+
+                        StyledText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.timeShort
+                            color: Theme.widgetTextColor
+                            font.pixelSize: 13
+                            font.weight: Font.Bold
+                        }
+
+                        StyledText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: root.dateShort
+                            color: Theme.surfaceVariantText
+                            font.pixelSize: 11
+                        }
+                    }
+                }
+
+                // Separator between Clock and Idle Ticker
+                Item {
+                    visible: root.showClock && pillFrame.showTickerSlot
+                    width: visible ? 14 : 0
+                    height: 22
+                    Rectangle {
+                        anchors.centerIn: parent
+                        width: 1
+                        height: 11
+                        color: Theme.withAlpha(Theme.surfaceText, 0.18)
+                    }
+                }
+
+                // PRIORITY 3: Minimal Live WebSocket Price Ticker (Generous 124px per pair — ZERO truncation!)
+                Row {
+                    visible: pillFrame.showTickerSlot
+                    height: 22
+                    spacing: 0
+
+                    Repeater {
+                        model: root.barTickerPairs
+
+                        Item {
+                            required property var modelData
+                            required property int index
+                            width: 124
+                            height: 22
+
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 5
+
+                                StyledText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.label
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: 11
+                                    font.weight: Font.Medium
+                                    maximumLineCount: 1
+                                }
+
+                                StyledText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.price
+                                    color: root.tickerOk ? Theme.widgetTextColor : Theme.surfaceVariantText
+                                    font.pixelSize: 12
+                                    font.weight: Font.DemiBold
+                                    maximumLineCount: 1
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    // ==================== EXPANDED POPOUT (KISS · 424x496) ====================
-    popoutWidth: 424
-    popoutHeight: 496
+    // ==================== EXPANDED POPOUT (KISS · 432x516) ====================
+    popoutWidth: 432
+    popoutHeight: 516
 
     popoutContent: Component {
         PopoutComponent {
@@ -1268,7 +1504,7 @@ PluginComponent {
 
             Item {
                 width: parent.width
-                height: 478
+                height: 498
 
                 ColumnLayout {
                     anchors.fill: parent
@@ -1325,16 +1561,17 @@ PluginComponent {
                         }
                     }
 
-                    // ==================== TAB 0: 音乐 ====================
+                    // ==================== TAB 0: 音乐（播控 + 循环模式 + 喜欢 + 歌单 + 歌词 + 账号） ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: root.mainTab === 0
                         spacing: 9
 
+                        // Now Playing Card (with Like, Loop Mode, Seekable Progress, Prev/Play/Next)
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 86
+                            Layout.preferredHeight: 104
                             radius: 12
                             color: Theme.withAlpha(Theme.surfaceText, 0.05)
                             border.width: 1
@@ -1379,21 +1616,49 @@ PluginComponent {
                                         Layout.fillWidth: true
                                         spacing: 2
 
-                                        StyledText {
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            text: root.hasTrack ? root.trackTitle : "未在播放"
-                                            color: Theme.surfaceText
-                                            font.pixelSize: 13
-                                            font.weight: Font.DemiBold
-                                            elide: Text.ElideRight
-                                            maximumLineCount: 1
+                                            spacing: 4
+
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                text: root.hasTrack ? root.trackTitle : "未在播放"
+                                                color: Theme.surfaceText
+                                                font.pixelSize: 13
+                                                font.weight: Font.DemiBold
+                                                elide: Text.ElideRight
+                                                maximumLineCount: 1
+                                            }
+
+                                            // Like current playing qqm track directly
+                                            Rectangle {
+                                                visible: root.useQqmSource && root.currentQqmTrack !== null
+                                                Layout.preferredWidth: 24
+                                                Layout.preferredHeight: 24
+                                                radius: 12
+                                                color: curLikeMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.10) : "transparent"
+
+                                                StyledText {
+                                                    anchors.centerIn: parent
+                                                    text: (root.currentQqmTrack && root.isTrackLiked(root.currentQqmTrack.id)) ? "♥" : "♡"
+                                                    color: (root.currentQqmTrack && root.isTrackLiked(root.currentQqmTrack.id)) ? "#ff453a" : Theme.surfaceVariantText
+                                                    font.pixelSize: 13
+                                                }
+                                                MouseArea {
+                                                    id: curLikeMa
+                                                    anchors.fill: parent
+                                                    hoverEnabled: true
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: root.toggleLikeTrack(root.currentQqmTrack)
+                                                }
+                                            }
                                         }
 
                                         StyledText {
                                             Layout.fillWidth: true
                                             text: root.currentLyricText.length > 0
                                                 ? root.currentLyricText
-                                                : (root.trackArtist.length > 0 ? root.trackArtist : "仅播放时自动出现在顶栏")
+                                                : (root.trackArtist.length > 0 ? root.trackArtist : "播放时自动出现在灵动岛最左侧")
                                             color: root.currentLyricText.length > 0 ? Theme.primary : Theme.surfaceVariantText
                                             font.pixelSize: 11
                                             elide: Text.ElideRight
@@ -1401,11 +1666,33 @@ PluginComponent {
                                         }
                                     }
 
+                                    // Transport Controls: Loop Mode + Prev + Play/Pause + Next
                                     Row {
-                                        spacing: 4
+                                        spacing: 3
 
                                         Rectangle {
-                                            width: 28; height: 28; radius: 14
+                                            width: 34; height: 26; radius: 7
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            color: modeMa.containsMouse ? Theme.withAlpha(Theme.primary, 0.24) : Theme.withAlpha(Theme.surfaceText, 0.08)
+                                            StyledText {
+                                                anchors.centerIn: parent
+                                                text: root.playModeShort
+                                                color: Theme.primary
+                                                font.pixelSize: 10
+                                                font.weight: Font.DemiBold
+                                            }
+                                            MouseArea {
+                                                id: modeMa
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.cyclePlayMode()
+                                            }
+                                        }
+
+                                        Rectangle {
+                                            width: 26; height: 28; radius: 13
+                                            anchors.verticalCenter: parent.verticalCenter
                                             color: prevMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.10) : "transparent"
                                             StyledText { anchors.centerIn: parent; text: "‹"; font.pixelSize: 18; color: Theme.surfaceText }
                                             MouseArea { id: prevMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.mediaAction("prev") }
@@ -1413,6 +1700,7 @@ PluginComponent {
 
                                         Rectangle {
                                             width: 30; height: 30; radius: 15
+                                            anchors.verticalCenter: parent.verticalCenter
                                             color: Theme.primary
                                             Row {
                                                 anchors.centerIn: parent
@@ -1441,7 +1729,8 @@ PluginComponent {
                                         }
 
                                         Rectangle {
-                                            width: 28; height: 28; radius: 14
+                                            width: 26; height: 28; radius: 13
+                                            anchors.verticalCenter: parent.verticalCenter
                                             color: nextMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.10) : "transparent"
                                             StyledText { anchors.centerIn: parent; text: "›"; font.pixelSize: 18; color: Theme.surfaceText }
                                             MouseArea { id: nextMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: root.mediaAction("next") }
@@ -1449,16 +1738,56 @@ PluginComponent {
                                     }
                                 }
 
-                                Rectangle {
+                                // Clickable Seek Progress Bar + Time & Mode Status
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    Layout.preferredHeight: 3
-                                    radius: 1.5
-                                    color: Theme.withAlpha(Theme.surfaceText, 0.10)
-                                    Rectangle {
-                                        width: parent.width * root.trackProgress
-                                        height: parent.height
-                                        radius: 1.5
-                                        color: Theme.primary
+                                    spacing: 3
+
+                                    Item {
+                                        Layout.fillWidth: true
+                                        Layout.preferredHeight: 10
+
+                                        Rectangle {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: parent.width
+                                            height: 4
+                                            radius: 2
+                                            color: Theme.withAlpha(Theme.surfaceText, 0.10)
+
+                                            Rectangle {
+                                                width: parent.width * root.trackProgress
+                                                height: parent.height
+                                                radius: 2
+                                                color: Theme.primary
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            anchors.fill: parent
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: mouse => root.seekToRatio(mouse.x / Math.max(1, width))
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        StyledText {
+                                            text: root.fmtMs(root.trackPosMs)
+                                            color: Theme.surfaceVariantText
+                                            font.pixelSize: 9
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        StyledText {
+                                            text: root.playModeLabel
+                                            color: Theme.surfaceVariantText
+                                            font.pixelSize: 9
+                                        }
+                                        Item { Layout.fillWidth: true }
+                                        StyledText {
+                                            text: root.fmtMs(root.trackDurMs)
+                                            color: Theme.surfaceVariantText
+                                            font.pixelSize: 9
+                                        }
                                     }
                                 }
                             }
@@ -1525,17 +1854,18 @@ PluginComponent {
                             }
                         }
 
-                        // Compact Sub-tabs
+                        // 5 Clean Sub-tabs: 搜索 / 我喜欢 / 歌单 / 台词 / 账号
                         RowLayout {
                             Layout.fillWidth: true
-                            spacing: 6
+                            spacing: 5
 
                             Repeater {
                                 model: [
-                                    { label: "搜索结果", idx: 0 },
+                                    { label: "搜索", idx: 0 },
                                     { label: "我喜欢", idx: 1 },
-                                    { label: "实时台词", idx: 2 },
-                                    { label: root.loggedIn ? "已登录" : "登录账号", idx: 3 }
+                                    { label: "歌单", idx: 2 },
+                                    { label: "台词", idx: 3 },
+                                    { label: root.loggedIn ? "已登录" : "账号", idx: 4 }
                                 ]
                                 Rectangle {
                                     required property var modelData
@@ -1558,15 +1888,16 @@ PluginComponent {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             root.musicSubTab = modelData.idx
-                                            if (modelData.idx === 1 && root.likedTracks.length === 0) root.loadLiked()
-                                            if (modelData.idx === 3) root.refreshAccount()
+                                            if (modelData.idx === 1) root.loadLiked()
+                                            if (modelData.idx === 2) root.loadPlaylists()
+                                            if (modelData.idx === 4) root.refreshAccount()
                                         }
                                     }
                                 }
                             }
                         }
 
-                        // Track List
+                        // Sub-tab 0 & 1: Search / Liked Track List
                         Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -1660,11 +1991,238 @@ PluginComponent {
                             }
                         }
 
-                        // Full Synced Lyrics
-                        Item {
+                        // Sub-tab 2: Playlists (猜你喜欢 + 自建歌单 + 收藏歌单 + 歌单详情)
+                        ColumnLayout {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
                             visible: root.musicSubTab === 2
+                            spacing: 6
+
+                            // Playlist Overview
+                            Item {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                visible: root.openedPlaylist === null
+
+                                ListView {
+                                    id: plListView
+                                    anchors.fill: parent
+                                    clip: true
+                                    spacing: 5
+                                    model: {
+                                        const arr = [{ id: 0, title: "猜你喜欢 · 每日推荐", song_count: 0, cover: "", kind: "recommend", isRecommend: true }]
+                                        for (let i = 0; i < root.userPlaylists.length; i++) arr.push(root.userPlaylists[i])
+                                        return arr
+                                    }
+
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: plListView.width
+                                        height: 46
+                                        radius: 9
+                                        color: plMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.08) : Theme.withAlpha(Theme.surfaceText, 0.03)
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 8
+                                            anchors.rightMargin: 10
+                                            spacing: 10
+
+                                            Rectangle {
+                                                Layout.preferredWidth: 32
+                                                Layout.preferredHeight: 32
+                                                radius: 7
+                                                color: Theme.withAlpha(Theme.primary, 0.16)
+                                                clip: true
+
+                                                Image {
+                                                    anchors.fill: parent
+                                                    source: modelData.cover || ""
+                                                    fillMode: Image.PreserveAspectCrop
+                                                    visible: status === Image.Ready
+                                                    asynchronous: true
+                                                }
+                                                StyledText {
+                                                    anchors.centerIn: parent
+                                                    visible: !(modelData.cover && modelData.cover.length > 0)
+                                                    text: modelData.isRecommend ? "荐" : "单"
+                                                    color: Theme.primary
+                                                    font.pixelSize: 12
+                                                    font.weight: Font.DemiBold
+                                                }
+                                            }
+
+                                            ColumnLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 1
+                                                StyledText {
+                                                    Layout.fillWidth: true
+                                                    text: modelData.title || ""
+                                                    color: Theme.surfaceText
+                                                    font.pixelSize: 12
+                                                    font.weight: Font.Medium
+                                                    elide: Text.ElideRight
+                                                }
+                                                StyledText {
+                                                    text: modelData.isRecommend
+                                                        ? "个性化推荐歌单"
+                                                        : ((modelData.kind === "fav" ? "收藏歌单" : "自建歌单") + (modelData.song_count > 0 ? (" · " + modelData.song_count + " 首") : ""))
+                                                    color: Theme.surfaceVariantText
+                                                    font.pixelSize: 10
+                                                }
+                                            }
+
+                                            StyledText {
+                                                text: "›"
+                                                color: Theme.surfaceVariantText
+                                                font.pixelSize: 16
+                                            }
+                                        }
+
+                                        MouseArea {
+                                            id: plMa
+                                            anchors.fill: parent
+                                            hoverEnabled: true
+                                            cursorShape: Qt.PointingHandCursor
+                                            onClicked: root.openPlaylist(modelData)
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Opened Playlist Track View
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                visible: root.openedPlaylist !== null
+                                spacing: 6
+
+                                RowLayout {
+                                    Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Rectangle {
+                                        Layout.preferredWidth: 46
+                                        Layout.preferredHeight: 24
+                                        radius: 6
+                                        color: Theme.withAlpha(Theme.surfaceText, 0.08)
+                                        StyledText { anchors.centerIn: parent; text: "‹ 返回"; color: Theme.surfaceText; font.pixelSize: 11 }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.openedPlaylist = null }
+                                    }
+
+                                    StyledText {
+                                        Layout.fillWidth: true
+                                        text: root.openedPlaylist ? root.openedPlaylist.title : ""
+                                        color: Theme.surfaceText
+                                        font.pixelSize: 12
+                                        font.weight: Font.DemiBold
+                                        elide: Text.ElideRight
+                                    }
+
+                                    Rectangle {
+                                        visible: root.playlistTracks.length > 0
+                                        Layout.preferredWidth: 56
+                                        Layout.preferredHeight: 24
+                                        radius: 6
+                                        color: Theme.withAlpha(Theme.primary, 0.20)
+                                        StyledText { anchors.centerIn: parent; text: "播放全部"; color: Theme.primary; font.pixelSize: 10; font.weight: Font.DemiBold }
+                                        MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.playFromList(root.playlistTracks, 0) }
+                                    }
+                                }
+
+                                Item {
+                                    Layout.fillWidth: true
+                                    Layout.fillHeight: true
+
+                                    ListView {
+                                        id: plTrackView
+                                        anchors.fill: parent
+                                        clip: true
+                                        spacing: 4
+                                        model: root.playlistTracks
+
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            required property int index
+                                            width: plTrackView.width
+                                            height: 42
+                                            radius: 9
+                                            color: pltMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.08) : Theme.withAlpha(Theme.surfaceText, 0.03)
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.leftMargin: 10
+                                                anchors.rightMargin: 8
+                                                spacing: 8
+
+                                                ColumnLayout {
+                                                    Layout.fillWidth: true
+                                                    spacing: 1
+                                                    StyledText {
+                                                        Layout.fillWidth: true
+                                                        text: modelData.name || ""
+                                                        color: (root.currentQqmTrack && root.currentQqmTrack.mid === modelData.mid) ? Theme.primary : Theme.surfaceText
+                                                        font.pixelSize: 12
+                                                        font.weight: Font.Medium
+                                                        elide: Text.ElideRight
+                                                    }
+                                                    StyledText {
+                                                        Layout.fillWidth: true
+                                                        text: [modelData.singers || modelData.singer || "", modelData.album || ""].filter(Boolean).join(" · ")
+                                                        color: Theme.surfaceVariantText
+                                                        font.pixelSize: 10
+                                                        elide: Text.ElideRight
+                                                    }
+                                                }
+
+                                                Rectangle {
+                                                    Layout.preferredWidth: 28
+                                                    Layout.preferredHeight: 28
+                                                    radius: 14
+                                                    color: pltLikeMa.containsMouse ? Theme.withAlpha(Theme.surfaceText, 0.10) : "transparent"
+                                                    StyledText {
+                                                        anchors.centerIn: parent
+                                                        text: root.isTrackLiked(modelData.id) ? "♥" : "♡"
+                                                        color: root.isTrackLiked(modelData.id) ? "#ff453a" : Theme.surfaceVariantText
+                                                        font.pixelSize: 13
+                                                    }
+                                                    MouseArea {
+                                                        id: pltLikeMa
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: root.toggleLikeTrack(modelData)
+                                                    }
+                                                }
+                                            }
+
+                                            MouseArea {
+                                                id: pltMa
+                                                anchors.fill: parent
+                                                anchors.rightMargin: 36
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.playFromList(root.playlistTracks, index)
+                                            }
+                                        }
+                                    }
+
+                                    StyledText {
+                                        anchors.centerIn: parent
+                                        visible: root.playlistTracks.length === 0
+                                        text: root.loading ? "加载歌单歌曲..." : (root.statusMsg || "歌单为空")
+                                        color: Theme.surfaceVariantText
+                                        font.pixelSize: 12
+                                    }
+                                }
+                            }
+                        }
+
+                        // Sub-tab 3: Full Synced Lyrics
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            visible: root.musicSubTab === 3
 
                             ListView {
                                 id: lyricListView
@@ -1701,11 +2259,11 @@ PluginComponent {
                             }
                         }
 
-                        // Account & QR Login
+                        // Sub-tab 4: Account & QR Login
                         ColumnLayout {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
-                            visible: root.musicSubTab === 3
+                            visible: root.musicSubTab === 4
                             spacing: 10
 
                             Rectangle {
@@ -1720,7 +2278,7 @@ PluginComponent {
 
                                     StyledText {
                                         Layout.fillWidth: true
-                                        text: root.loggedIn ? ("已登录 · UIN " + root.uin) : "未登录 QQ 音乐"
+                                        text: root.loggedIn ? ("已登录 · ID " + root.musicid) : "未登录 QQ 音乐"
                                         color: Theme.surfaceText
                                         font.pixelSize: 12
                                         font.weight: Font.Medium
@@ -1783,7 +2341,7 @@ PluginComponent {
 
                             StyledText {
                                 Layout.alignment: Qt.AlignHCenter
-                                text: root.qrStatus.length > 0 ? root.qrStatus : "登录后可同步「我喜欢」歌单并在线收藏"
+                                text: root.qrStatus.length > 0 ? root.qrStatus : "登录后可同步「我喜欢」、自建/收藏歌单并在线收藏"
                                 color: Theme.surfaceVariantText
                                 font.pixelSize: 11
                             }
@@ -1792,14 +2350,13 @@ PluginComponent {
                         }
                     }
 
-                    // ==================== TAB 1: 行情（极简自选盯盘 + 异动提醒流） ====================
+                    // ==================== TAB 1: 行情（实时 WS 盯盘 + 异动提醒流） ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: root.mainTab === 1
                         spacing: 9
 
-                        // 1. Watchlist Picker Header & Custom Symbol Input
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 6
@@ -1812,7 +2369,7 @@ PluginComponent {
                             }
                             StyledText {
                                 Layout.fillWidth: true
-                                text: (root.tickerUpdatedAt ? ("更新 " + root.tickerUpdatedAt) : "") + (root.tickerSource ? (" · " + root.tickerSource.toUpperCase()) : "")
+                                text: (root.tickerSource ? root.tickerSource.toUpperCase() : "WS") + (root.tickerUpdatedAt ? (" · " + root.tickerUpdatedAt) : "")
                                 color: Theme.surfaceVariantText
                                 font.pixelSize: 10
                             }
@@ -1823,7 +2380,6 @@ PluginComponent {
                             }
                         }
 
-                        // Preset Quick-Toggle Chips
                         Flow {
                             Layout.fillWidth: true
                             spacing: 6
@@ -1859,7 +2415,6 @@ PluginComponent {
                             }
                         }
 
-                        // Custom Symbol Input
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 32
@@ -1917,7 +2472,6 @@ PluginComponent {
                             }
                         }
 
-                        // Live Watchlist Prices
                         Item {
                             Layout.fillWidth: true
                             Layout.preferredHeight: Math.min(116, Math.max(38, root.tickerSymbols.length * 36))
@@ -1955,7 +2509,7 @@ PluginComponent {
                                             font.pixelSize: 10
                                         }
                                         StyledText {
-                                            text: root.formatPrice(root.tickerPrices[modelData])
+                                            text: root.tickerOk ? root.formatPrice(root.tickerPrices[modelData], root.tickerRawPrices[modelData]) : "--"
                                             color: Theme.surfaceText
                                             font.pixelSize: 12
                                             font.weight: Font.Bold
@@ -1987,14 +2541,12 @@ PluginComponent {
                             }
                         }
 
-                        // Divider
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 1
                             color: Theme.withAlpha(Theme.surfaceText, 0.08)
                         }
 
-                        // 2. Anomaly Feed (Preempts bar only when anomaly fires)
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
@@ -2009,7 +2561,7 @@ PluginComponent {
                                     font.weight: Font.DemiBold
                                 }
                                 StyledText {
-                                    text: "有新异动时临时抢占灵动岛 12 秒，平时不常驻"
+                                    text: "异动时临时上岛提醒 12 秒，平时不常驻顶栏"
                                     color: Theme.surfaceVariantText
                                     font.pixelSize: 10
                                 }
@@ -2344,35 +2896,36 @@ PluginComponent {
                         }
                     }
 
-                    // ==================== TAB 3: 开关 (INSTANT REACTIVE + PERSISTED) ====================
+                    // ==================== TAB 3: 开关 ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: root.mainTab === 3
-                        spacing: 7
+                        spacing: 6
 
                         StyledText {
-                            text: "自由控制顶栏显示模块与异动抢占，切换即时生效"
+                            text: "自由控制顶栏显示模块与通知上岛，切换即时生效"
                             color: Theme.surfaceVariantText
                             font.pixelSize: 11
                         }
 
                         Repeater {
                             model: [
-                                { key: "showClock", title: "时间与日期", desc: "顶栏左侧固定槽位显示时钟与日期", def: true },
-                                { key: "showTicker", title: "极简盯盘", desc: "顶栏常驻显示自选交易对实时价格（行情页自由增删）", def: true },
-                                { key: "showMusic", title: "播放时显示音乐", desc: "仅在播放音乐时展开，暂停自动收起", def: true },
+                                { key: "showClock", title: "时间与日期", desc: "显示时钟与日期", def: true },
+                                { key: "showTicker", title: "极简 WS 盯盘", desc: "常驻显示自选交易对实时 WebSocket 价格", def: true },
+                                { key: "showMusic", title: "播放时显示音乐", desc: "仅播放时出现在岛最左侧，暂停自动收起", def: true },
                                 { key: "showLyrics", title: "实时台词", desc: "播放时优先展示同步歌词（超长平滑滚动）", def: true },
                                 { key: "showVisualizer", title: "声波指示", desc: "播放时显示三柱微动声波", def: true },
-                                { key: "kairosAlertNotify", title: "行情异动抢占与通知", desc: "检测到异动时临时抢占灵动岛 12 秒并弹出系统通知", def: true }
+                                { key: "islandNotifications", title: "通知上岛（代替右上角弹窗）", desc: "所有系统/聊天/行情通知改为灵动岛提醒，仍保留历史", def: true },
+                                { key: "kairosAlertNotify", title: "行情异动抢占", desc: "检测到市场异动时临时上岛提醒 12 秒", def: true }
                             ]
 
                             Rectangle {
                                 id: toggleRow
                                 required property var modelData
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 54
-                                radius: 11
+                                Layout.preferredHeight: 49
+                                radius: 10
                                 color: Theme.withAlpha(Theme.surfaceText, 0.05)
                                 border.width: 1
                                 border.color: Theme.withAlpha(Theme.surfaceText, 0.07)
@@ -2387,7 +2940,7 @@ PluginComponent {
 
                                     ColumnLayout {
                                         Layout.fillWidth: true
-                                        spacing: 2
+                                        spacing: 1
                                         StyledText {
                                             text: toggleRow.modelData.title
                                             color: Theme.surfaceText

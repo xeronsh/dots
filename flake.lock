@@ -122,11 +122,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1795880004,
-        "narHash": "sha256-lRpo8W8Cr5kcB5EUsQQiY7223BRV8IZ3QLKiYnVaPKc=",
+        "lastModified": 1795885130,
+        "narHash": "sha256-6VKOvMf657R6rXoC3W57evXkUolUtywcsi24UHEO5Uc=",
         "owner": "xeronsh",
         "repo": "QQMusicApi-rs",
-        "rev": "8ae0b804f578bf5ec1f86cd339c1f94fe04ba751",
+        "rev": "299846bac34579e4e972030b84de966a67bd3459",
         "type": "github"
       },
       "original": {
