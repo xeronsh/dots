@@ -210,6 +210,138 @@ PluginComponent {
     property var seenNotifIds: ({})
     property bool notifMonitorReady: false
 
+    // ==================== RECENT MESSAGE HISTORY (LIVE + DMS PERSISTED HISTORY) ====================
+    property var recentMessages: []        // [{ id, kind, source, category, app, summary, body, badge, image, icon, accent, tsMs }]
+    property int unreadMessageCount: 0
+    property string messageFilter: "all"   // "all" | "chat" | "market" | "other"
+    property string expandedMsgId: ""
+    property bool historySeeded: false
+
+    function classifyMessageCategory(app, source) {
+        if (source === "market") return "market"
+        const low = String(app || "").toLowerCase()
+        if (/行情|kairos/.test(low)) return "market"
+        if (/wechat|微信|telegram|电报|\btg\b|discord|slack|qq(?!音乐)|mail|邮件/.test(low)) return "chat"
+        return "other"
+    }
+
+    function formatHistoryTime(tsMs) {
+        const ms = Number(tsMs || 0)
+        if (!ms) return ""
+        const now = root.nowDate || new Date()
+        const d = new Date(ms)
+        const diffSec = Math.floor((now.getTime() - ms) / 1000)
+        if (diffSec < 60) return "刚刚"
+        const hhmm = pad2(d.getHours()) + ":" + pad2(d.getMinutes())
+        if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+            return hhmm
+        }
+        return pad2(d.getMonth() + 1) + "/" + pad2(d.getDate()) + " " + hhmm
+    }
+
+    function recordRecentMessage(entry, countUnread) {
+        if (!entry || (!entry.summary && !entry.body)) return
+        const id = String(entry.id || (String(entry.tsMs || Date.now()) + "_" + Math.random().toString(36).slice(2, 7)))
+        const existing = root.recentMessages || []
+        for (let i = 0; i < existing.length; i++) {
+            if (existing[i].id === id) return
+        }
+        const rec = {
+            id: id,
+            kind: entry.kind || "notif",
+            source: entry.source || "system",
+            category: classifyMessageCategory(entry.app, entry.source),
+            app: String(entry.app || "通知"),
+            summary: String(entry.summary || entry.app || ""),
+            body: String(entry.body || ""),
+            badge: String(entry.badge || ""),
+            image: String(entry.image || ""),
+            icon: String(entry.icon || "material:notifications"),
+            accent: String(entry.accent || "transparent"),
+            tsMs: Number(entry.tsMs || Date.now())
+        }
+        const next = [rec].concat(existing)
+        next.sort((a, b) => (b.tsMs || 0) - (a.tsMs || 0))
+        root.recentMessages = next.slice(0, 60)
+        if (countUnread && !(root.interactionActive && root.mainTab === 4)) {
+            root.unreadMessageCount = Math.min(99, root.unreadMessageCount + 1)
+        }
+    }
+
+    function removeRecentMessage(id) {
+        root.recentMessages = (root.recentMessages || []).filter(m => m.id !== id)
+    }
+
+    function clearRecentMessages() {
+        root.recentMessages = []
+        root.unreadMessageCount = 0
+        root.expandedMsgId = ""
+    }
+
+    function seedHistoryFromDMS() {
+        if (root.historySeeded) return
+        if (typeof NotificationService === "undefined") return
+        const hist = NotificationService.historyList || []
+        if (!Array.isArray(hist) || hist.length === 0) return
+        root.historySeeded = true
+        const seeded = []
+        const seen = {}
+        const cur = root.recentMessages || []
+        for (let i = 0; i < cur.length; i++) {
+            seen[cur[i].id] = true
+            seeded.push(cur[i])
+        }
+        const limit = Math.min(40, hist.length)
+        for (let i = 0; i < limit; i++) {
+            const h = hist[i]
+            if (!h) continue
+            const app = String(h.appName || "系统通知").trim()
+            const sum = String(h.summary || "").trim()
+            const body = String(h.body || "").replace(/\s+/g, " ").trim()
+            const summaryLine = sum || body || app
+            const bodyLine = (sum && body && body !== sum) ? body : ""
+            if (!summaryLine) continue
+            const fullText = [app, summaryLine, bodyLine].filter(Boolean).join(" · ")
+            const urg = Number(h.urgency !== undefined ? h.urgency : 1)
+            const isCrit = (urg === 2)
+            const kind = isCrit
+                ? (fullText.indexOf("上冲") >= 0 ? "up" : "down")
+                : (fullText.indexOf("上冲") >= 0 ? "up" : (fullText.indexOf("下杀") >= 0 ? "down" : "notif"))
+            const imgSrc = (NotificationService.notificationImageSource)
+                ? NotificationService.notificationImageSource(h.image || "", h.appIcon || "")
+                : String(h.image || "")
+            const fbIcon = (NotificationService.notificationFallbackIcon)
+                ? NotificationService.notificationFallbackIcon(h.image || "", h.appIcon || "")
+                : ""
+            const vis = resolveAppVisual(app, h.appIcon || "", h.desktopEntry || "", imgSrc, fbIcon, kind)
+            const id = "dms_" + String(h.id || (h.timestamp + "_" + i))
+            if (seen[id]) continue
+            seen[id] = true
+            seeded.push({
+                id: id,
+                kind: kind,
+                source: app === "行情" ? "market" : "system",
+                category: classifyMessageCategory(app, app === "行情" ? "market" : "system"),
+                app: app,
+                summary: summaryLine,
+                body: bodyLine,
+                badge: isCrit ? (fullText.indexOf("上冲") >= 0 ? "上冲" : (app === "行情" ? "下杀" : "紧急")) : "",
+                image: vis.image,
+                icon: vis.icon,
+                accent: vis.accent,
+                tsMs: Number(h.timestamp || Date.now())
+            })
+        }
+        seeded.sort((a, b) => (b.tsMs || 0) - (a.tsMs || 0))
+        root.recentMessages = seeded.slice(0, 60)
+    }
+
+    readonly property var filteredRecentMessages: {
+        const list = root.recentMessages || []
+        if (root.messageFilter === "all") return list
+        return list.filter(m => m.category === root.messageFilter)
+    }
+
     readonly property bool alertIconIsVector: alertIcon.startsWith("material:")
     readonly property color alertAccentColor: {
         if (alertKind === "up") return "#30d158"
@@ -377,6 +509,19 @@ PluginComponent {
             durationMs: durationMs || 8000,
             sendDesktop: !!sendDesktop
         }
+        root.recordRecentMessage({
+            id: opts.msgId || (String(Date.now()) + "_" + appLabel + "_" + item.summary.slice(0, 16)),
+            kind: item.kind,
+            source: item.source,
+            app: item.app,
+            summary: item.summary,
+            body: item.body,
+            badge: item.badge,
+            image: item.image,
+            icon: item.icon,
+            accent: item.accent,
+            tsMs: Number(opts.tsMs || Date.now())
+        }, true)
         if (alertActive) {
             const q = alertQueue.slice()
             if (q.length < 4) {
@@ -493,7 +638,9 @@ PluginComponent {
                     icon: vis.icon,
                     accent: vis.accent,
                     wrapper: w,
-                    suppressSound: suppressSnd
+                    suppressSound: suppressSnd,
+                    msgId: "notif_" + id,
+                    tsMs: w.time ? w.time.getTime() : Date.now()
                 }
             )
         }
@@ -516,6 +663,12 @@ PluginComponent {
         }
         function onNotificationsChanged() {
             root.syncIncomingNotifications()
+        }
+        function onHistoryLoadedChanged() {
+            root.seedHistoryFromDMS()
+        }
+        function onHistoryListChanged() {
+            if (!root.historySeeded) root.seedHistoryFromDMS()
         }
     }
 
@@ -950,6 +1103,7 @@ PluginComponent {
         Qt.callLater(pushWorkerConfig)
         Qt.callLater(applyNotificationRouting)
         Qt.callLater(syncIncomingNotifications)
+        Qt.callLater(seedHistoryFromDMS)
         Qt.callLater(syncAudioMuteForScreenState)
     }
     Component.onDestruction: {
@@ -970,6 +1124,12 @@ PluginComponent {
             if (alertSource === "market") mainTab = 1
             dismissAllAlerts()
         }
+        if (interactionActive && mainTab === 4) {
+            unreadMessageCount = 0
+        }
+    }
+    onMainTabChanged: {
+        if (mainTab === 4) unreadMessageCount = 0
     }
 
     // ==================== MUSIC ACTIONS ====================
@@ -1143,7 +1303,7 @@ PluginComponent {
         function close() { root.closePopout() }
         function setTab(idx: string) {
             const n = parseInt(idx)
-            if (!isNaN(n) && n >= 0 && n <= 3) root.mainTab = n
+            if (!isNaN(n) && n >= 0 && n <= 4) root.mainTab = n
         }
         function setMusicSub(idx: string) {
             const n = parseInt(idx)
@@ -2098,6 +2258,7 @@ PluginComponent {
                             Repeater {
                                 model: [
                                     { label: "音乐", idx: 0 },
+                                    { label: "消息", idx: 4 },
                                     { label: "行情", idx: 1 },
                                     { label: "日历", idx: 2 },
                                     { label: "开关", idx: 3 }
@@ -2110,12 +2271,26 @@ PluginComponent {
                                     radius: 7
                                     color: root.mainTab === modelData.idx ? Theme.withAlpha(Theme.surfaceText, 0.13) : "transparent"
 
-                                    StyledText {
+                                    Row {
                                         anchors.centerIn: parent
-                                        text: modelData.label
-                                        color: root.mainTab === modelData.idx ? Theme.surfaceText : Theme.surfaceVariantText
-                                        font.pixelSize: 12
-                                        font.weight: root.mainTab === modelData.idx ? Font.DemiBold : Font.Normal
+                                        spacing: 4
+
+                                        StyledText {
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: modelData.label
+                                            color: root.mainTab === modelData.idx ? Theme.surfaceText : Theme.surfaceVariantText
+                                            font.pixelSize: 12
+                                            font.weight: root.mainTab === modelData.idx ? Font.DemiBold : Font.Normal
+                                        }
+
+                                        StyledText {
+                                            visible: modelData.idx === 4 && root.unreadMessageCount > 0
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            text: String(root.unreadMessageCount)
+                                            color: Theme.primary
+                                            font.pixelSize: 10
+                                            font.weight: Font.Bold
+                                        }
                                     }
 
                                     MouseArea {
@@ -2124,8 +2299,315 @@ PluginComponent {
                                         onClicked: {
                                             root.mainTab = modelData.idx
                                             if (modelData.idx === 1) root.pushWorkerConfig()
+                                            if (modelData.idx === 4) {
+                                                root.seedHistoryFromDMS()
+                                                root.unreadMessageCount = 0
+                                            }
                                         }
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // ==================== TAB 4: 消息（最近消息历史，防错过） ====================
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        visible: root.mainTab === 4
+                        spacing: 8
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            StyledText {
+                                text: "最近消息"
+                                color: Theme.surfaceText
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+
+                            StyledText {
+                                text: root.filteredRecentMessages.length + " 条"
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: 10
+                            }
+
+                            Item { Layout.fillWidth: true }
+
+                            Repeater {
+                                model: [
+                                    { key: "all", label: "全部" },
+                                    { key: "chat", label: "聊天" },
+                                    { key: "market", label: "行情" },
+                                    { key: "other", label: "其他" }
+                                ]
+
+                                Rectangle {
+                                    required property var modelData
+                                    readonly property bool activeFilter: root.messageFilter === modelData.key
+                                    implicitWidth: filterLbl.implicitWidth + 12
+                                    implicitHeight: 22
+                                    radius: 6
+                                    color: activeFilter ? Theme.withAlpha(Theme.primary, 0.20) : Theme.withAlpha(Theme.surfaceText, 0.05)
+                                    border.width: 1
+                                    border.color: activeFilter ? Theme.withAlpha(Theme.primary, 0.45) : Theme.withAlpha(Theme.surfaceText, 0.07)
+
+                                    StyledText {
+                                        id: filterLbl
+                                        anchors.centerIn: parent
+                                        text: modelData.label
+                                        color: activeFilter ? Theme.primary : Theme.surfaceVariantText
+                                        font.pixelSize: 10
+                                        font.weight: activeFilter ? Font.DemiBold : Font.Normal
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.messageFilter = modelData.key
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                visible: root.recentMessages.length > 0
+                                implicitWidth: clearLbl.implicitWidth + 12
+                                implicitHeight: 22
+                                radius: 6
+                                color: clearMa.containsMouse ? Theme.withAlpha("#ff453a", 0.20) : Theme.withAlpha(Theme.surfaceText, 0.05)
+
+                                StyledText {
+                                    id: clearLbl
+                                    anchors.centerIn: parent
+                                    text: "清空"
+                                    color: clearMa.containsMouse ? "#ff453a" : Theme.surfaceVariantText
+                                    font.pixelSize: 10
+                                }
+
+                                MouseArea {
+                                    id: clearMa
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: root.clearRecentMessages()
+                                }
+                            }
+                        }
+
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            clip: true
+
+                            ListView {
+                                id: recentMsgList
+                                anchors.fill: parent
+                                spacing: 7
+                                clip: true
+                                boundsBehavior: Flickable.StopAtBounds
+                                model: root.filteredRecentMessages
+
+                                delegate: Rectangle {
+                                    id: msgCard
+                                    required property var modelData
+                                    readonly property bool isVecIcon: String(modelData.icon || "").startsWith("material:")
+                                    readonly property color cardAccent: {
+                                        if (modelData.kind === "up") return "#30d158"
+                                        if (modelData.kind === "down") return "#ff453a"
+                                        if (modelData.accent && modelData.accent !== "transparent") return modelData.accent
+                                        return Theme.primary
+                                    }
+                                    readonly property bool isExpanded: root.expandedMsgId === modelData.id
+
+                                    width: recentMsgList.width
+                                    height: Math.max(58, msgRow.implicitHeight + 16)
+                                    radius: 12
+                                    color: msgCardHover.hovered
+                                        ? Theme.withAlpha(Theme.surfaceText, 0.08)
+                                        : Theme.withAlpha(Theme.surfaceText, 0.045)
+                                    border.width: 1
+                                    border.color: msgCardHover.hovered
+                                        ? Theme.withAlpha(cardAccent, 0.34)
+                                        : Theme.withAlpha(Theme.surfaceText, 0.07)
+
+                                    HoverHandler { id: msgCardHover }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: {
+                                            if (modelData.source === "market") {
+                                                root.mainTab = 1
+                                                root.pushWorkerConfig()
+                                            } else {
+                                                root.expandedMsgId = (root.expandedMsgId === modelData.id) ? "" : modelData.id
+                                            }
+                                        }
+                                    }
+
+                                    RowLayout {
+                                        id: msgRow
+                                        anchors.left: parent.left
+                                        anchors.right: parent.right
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 10
+                                        spacing: 10
+
+                                        Rectangle {
+                                            Layout.preferredWidth: 34
+                                            Layout.preferredHeight: 34
+                                            Layout.alignment: Qt.AlignTop
+                                            Layout.topMargin: 2
+                                            radius: 9
+                                            color: (histAvatarImg.status === Image.Ready || !msgCard.isVecIcon)
+                                                ? Theme.withAlpha(Theme.surfaceText, 0.04)
+                                                : Theme.withAlpha(msgCard.cardAccent, 0.18)
+                                            border.width: 1
+                                            border.color: Theme.withAlpha(Theme.surfaceText, 0.08)
+                                            clip: true
+
+                                            Image {
+                                                id: histAvatarImg
+                                                anchors.fill: parent
+                                                source: modelData.image || ""
+                                                fillMode: Image.PreserveAspectCrop
+                                                smooth: true
+                                                mipmap: true
+                                                asynchronous: true
+                                                visible: (modelData.image || "").length > 0 && status === Image.Ready
+                                            }
+
+                                            AppIconRenderer {
+                                                anchors.centerIn: parent
+                                                width: msgCard.isVecIcon ? 20 : 26
+                                                height: width
+                                                visible: histAvatarImg.status !== Image.Ready
+                                                iconValue: modelData.icon || "material:notifications"
+                                                iconSize: msgCard.isVecIcon ? 20 : 26
+                                                iconColor: msgCard.cardAccent
+                                                materialIconSizeAdjustment: 2
+                                                fallbackText: (modelData.app || "N").charAt(0).toUpperCase()
+                                                fallbackBackgroundColor: Theme.withAlpha(msgCard.cardAccent, 0.20)
+                                                fallbackTextColor: msgCard.cardAccent
+                                                fallbackRadius: 8
+                                            }
+                                        }
+
+                                        ColumnLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 2
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 5
+
+                                                StyledText {
+                                                    text: modelData.app || "通知"
+                                                    color: (modelData.kind === "up" || modelData.kind === "down" || (modelData.accent && modelData.accent !== "transparent"))
+                                                        ? msgCard.cardAccent
+                                                        : Theme.surfaceVariantText
+                                                    font.pixelSize: 11
+                                                    font.weight: Font.Bold
+                                                    maximumLineCount: 1
+                                                    elide: Text.ElideRight
+                                                }
+
+                                                Rectangle {
+                                                    visible: (modelData.badge || "").length > 0
+                                                    implicitWidth: histBadgeLbl.implicitWidth + 8
+                                                    implicitHeight: 15
+                                                    radius: 4
+                                                    color: Theme.withAlpha(msgCard.cardAccent, 0.18)
+
+                                                    StyledText {
+                                                        id: histBadgeLbl
+                                                        anchors.centerIn: parent
+                                                        text: modelData.badge || ""
+                                                        color: msgCard.cardAccent
+                                                        font.pixelSize: 9
+                                                        font.weight: Font.Bold
+                                                    }
+                                                }
+
+                                                Item { Layout.fillWidth: true }
+
+                                                StyledText {
+                                                    text: root.formatHistoryTime(modelData.tsMs)
+                                                    color: Theme.withAlpha(Theme.surfaceVariantText, 0.78)
+                                                    font.pixelSize: 10
+                                                }
+
+                                                Rectangle {
+                                                    visible: msgCardHover.hovered
+                                                    implicitWidth: 16
+                                                    implicitHeight: 16
+                                                    radius: 8
+                                                    color: delMsgMa.containsMouse ? Theme.withAlpha("#ff453a", 0.24) : Theme.withAlpha(Theme.surfaceText, 0.08)
+
+                                                    StyledText {
+                                                        anchors.centerIn: parent
+                                                        text: "×"
+                                                        color: delMsgMa.containsMouse ? "#ff453a" : Theme.surfaceVariantText
+                                                        font.pixelSize: 11
+                                                    }
+
+                                                    MouseArea {
+                                                        id: delMsgMa
+                                                        anchors.fill: parent
+                                                        hoverEnabled: true
+                                                        cursorShape: Qt.PointingHandCursor
+                                                        onClicked: root.removeRecentMessage(modelData.id)
+                                                    }
+                                                }
+                                            }
+
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                text: modelData.summary || ""
+                                                color: Theme.surfaceText
+                                                font.pixelSize: 12
+                                                font.weight: Font.DemiBold
+                                                maximumLineCount: 1
+                                                elide: Text.ElideRight
+                                            }
+
+                                            StyledText {
+                                                Layout.fillWidth: true
+                                                visible: (modelData.body || "").length > 0
+                                                text: modelData.body || ""
+                                                color: Theme.withAlpha(Theme.surfaceText, 0.72)
+                                                font.pixelSize: 11
+                                                wrapMode: Text.Wrap
+                                                elide: Text.ElideRight
+                                                maximumLineCount: msgCard.isExpanded ? 8 : 2
+                                                lineHeight: 1.25
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column {
+                                anchors.centerIn: parent
+                                spacing: 4
+                                visible: root.filteredRecentMessages.length === 0
+
+                                StyledText {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: "暂无最近消息"
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: 13
+                                    font.weight: Font.Medium
+                                }
+
+                                StyledText {
+                                    anchors.horizontalCenter: parent.horizontalCenter
+                                    text: "微信、Telegram、行情异动与系统通知会自动保存在这里"
+                                    color: Theme.withAlpha(Theme.surfaceVariantText, 0.72)
+                                    font.pixelSize: 11
                                 }
                             }
                         }
