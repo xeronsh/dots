@@ -264,6 +264,9 @@ window-rule {
     match app-id="zoom"
     open-floating true
 }
+// Dedicated hidden scratch workspace for AI / web floating drawers
+workspace "scratch"
+
 // Open dms windows as floating by default
 window-rule {
     match app-id=r#"org.quickshell$"#

@@ -12,12 +12,29 @@ const { execSync } = require("child_process");
 const re = new RegExp(process.argv[1]);
 const wins = JSON.parse(execSync("niri msg -j windows", { encoding: "utf8" }));
 const wss  = JSON.parse(execSync("niri msg -j workspaces", { encoding: "utf8" }));
-const activeWs = wss.find(w => w.is_focused) || wss.find(w => w.is_active) || { id: 0, idx: 1 };
-const match = wins.find(w => re.test(w.app_id || ""));
-if (!match) {
+const wsById = new Map(wss.map(w => [w.id, w]));
+const activeWs = wss.find(w => w.is_focused) || wss.find(w => w.is_active) || { id: 0, idx: 1, name: "", output: "" };
+const matches = wins.filter(w => re.test(w.app_id || ""));
+if (matches.length === 0) {
   console.log("NONE");
 } else {
-  console.log([match.id, match.is_focused ? "1" : "0", match.workspace_id || 0, activeWs.id, activeWs.idx].join(" "));
+  // Prefer: 1) currently focused match, 2) match on active workspace, 3) first match
+  const match = matches.find(w => w.is_focused)
+    || matches.find(w => w.workspace_id === activeWs.id)
+    || matches[0];
+  const winWs = wsById.get(match.workspace_id) || { output: "" };
+  const activeRef = activeWs.name ? activeWs.name : String(activeWs.idx);
+  const hasScratch = wss.some(w => w.name === "scratch") ? "1" : "0";
+  console.log([
+    match.id,
+    match.is_focused ? "1" : "0",
+    match.workspace_id || 0,
+    activeWs.id,
+    activeRef,
+    winWs.output || "",
+    activeWs.output || "",
+    hasScratch
+  ].join("\t"));
 }
 ' "$REGEX")"
 
@@ -26,18 +43,24 @@ if [ "$INFO" = "NONE" ]; then
   exit 0
 fi
 
-read -r WIN_ID IS_FOCUSED WIN_WS ACTIVE_WS_ID ACTIVE_WS_IDX <<< "$INFO"
+IFS=$'\t' read -r WIN_ID IS_FOCUSED WIN_WS ACTIVE_WS_ID ACTIVE_REF WIN_OUT ACTIVE_OUT HAS_SCRATCH <<< "$INFO"
 
 if [ "$IS_FOCUSED" = "1" ]; then
   if [ "$MODE" = "scratch" ]; then
-    # Tuck floating drawer away onto workspace 9 without closing session
-    niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false 9
+    TARGET_WS="9"
+    [ "$HAS_SCRATCH" = "1" ] && TARGET_WS="scratch"
+    niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false "$TARGET_WS"
   else
     niri msg action focus-window-previous
   fi
 else
-  if [ "$MODE" = "scratch" ] && [ "$WIN_WS" != "$ACTIVE_WS_ID" ]; then
-    niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false "$ACTIVE_WS_IDX"
+  if [ "$MODE" = "scratch" ]; then
+    if [ -n "$ACTIVE_OUT" ] && [ -n "$WIN_OUT" ] && [ "$WIN_OUT" != "$ACTIVE_OUT" ]; then
+      niri msg action move-window-to-monitor --id "$WIN_ID" "$ACTIVE_OUT"
+    fi
+    if [ "$WIN_WS" != "$ACTIVE_WS_ID" ]; then
+      niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false "$ACTIVE_REF"
+    fi
   fi
   niri msg action focus-window --id "$WIN_ID"
 fi

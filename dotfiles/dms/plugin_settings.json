@@ -2,10 +2,14 @@
   "qqMusicIsland": {
     "enabled": true,
     "showClock": true,
+    "showTicker": true,
+    "tickerSymbols": [
+      "BTCUSDT",
+      "ETHUSDT"
+    ],
     "showMusic": true,
     "showLyrics": true,
     "showVisualizer": true,
-    "showKairos": true,
     "kairosAlertNotify": true
   },
   "qqLyricsBar": {

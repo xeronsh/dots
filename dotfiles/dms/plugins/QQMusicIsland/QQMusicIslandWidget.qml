@@ -11,46 +11,211 @@ import "lunar.js" as Lunar
 PluginComponent {
     id: root
 
-    // ==================== PERSISTED MODULE TOGGLES ====================
-    function settingBool(key, fallback) {
-        if (pluginData && pluginData[key] !== undefined) {
-            return Boolean(pluginData[key])
+    // ==================== PERSISTED SETTINGS (FIXED REACTIVE + DISK SYNC) ====================
+    function settingVal(key, fallback) {
+        if (pluginData && pluginData[key] !== undefined && pluginData[key] !== null) {
+            return pluginData[key]
         }
         return fallback
     }
 
-    function toggleSetting(key, fallback) {
-        const next = !settingBool(key, fallback)
-        if (typeof SettingsData !== "undefined" && SettingsData.setPluginSetting) {
-            SettingsData.setPluginSetting(root.pluginId || "qqMusicIsland", key, next)
+    function settingBool(key, fallback) {
+        return Boolean(settingVal(key, fallback))
+    }
+
+    function saveSetting(key, val) {
+        const pid = root.pluginId || "qqMusicIsland"
+        // 1. Optimistic local reactive update via object replacement (0ms UI feedback)
+        const next = Object.assign({}, root.pluginData || {})
+        next[key] = val
+        root.pluginData = next
+        // 2. Persist via DMS PluginService (writes plugin_settings.json + emits pluginDataChanged)
+        if (root.pluginService && root.pluginService.savePluginData) {
+            root.pluginService.savePluginData(pid, key, val)
+        } else if (typeof PluginService !== "undefined" && PluginService.savePluginData) {
+            PluginService.savePluginData(pid, key, val)
+        } else if (typeof SettingsData !== "undefined" && SettingsData.setPluginSetting) {
+            SettingsData.setPluginSetting(pid, key, val)
         }
     }
 
-    function setSettingExplicit(key, val) {
-        if (typeof SettingsData !== "undefined" && SettingsData.setPluginSetting) {
-            SettingsData.setPluginSetting(root.pluginId || "qqMusicIsland", key, Boolean(val))
-        }
+    function toggleSetting(key, fallback) {
+        saveSetting(key, !settingBool(key, fallback))
     }
 
     readonly property bool showClock: settingBool("showClock", true)
+    readonly property bool showTicker: settingBool("showTicker", true)
     readonly property bool showMusic: settingBool("showMusic", true)
     readonly property bool showLyrics: settingBool("showLyrics", true)
     readonly property bool showVisualizer: settingBool("showVisualizer", true)
-    readonly property bool showKairos: settingBool("showKairos", true)
     readonly property bool kairosAlertNotify: settingBool("kairosAlertNotify", true)
 
-    // ==================== SIMULATION OVERRIDE STATE (E2E ONLY, OFF BY DEFAULT) ====================
+    onKairosAlertNotifyChanged: {
+        if (!kairosAlertNotify) {
+            alertQueue = []
+            dismissAlert()
+        }
+    }
+
+    readonly property var tickerSymbols: {
+        const raw = settingVal("tickerSymbols", ["BTCUSDT", "ETHUSDT"])
+        if (Array.isArray(raw)) {
+            const out = []
+            for (let i = 0; i < raw.length; i++) {
+                const s = normalizeSymbol(raw[i])
+                if (s && out.indexOf(s) === -1 && out.length < 8) out.push(s)
+            }
+            return out
+        }
+        return ["BTCUSDT", "ETHUSDT"]
+    }
+
+    // Single coalesced reactive config signature: triggers worker sync on ANY source of change
+    readonly property string workerConfigKey: JSON.stringify({
+        symbols: tickerSymbols,
+        tickerEnabled: showTicker,
+        kairosEnabled: kairosAlertNotify || interactionActive
+    })
+    onWorkerConfigKeyChanged: Qt.callLater(pushWorkerConfig)
+
+    function normalizeSymbol(raw) {
+        if (!raw) return ""
+        const s = String(raw).trim().toUpperCase().replace(/[^A-Z0-9]/g, "")
+        if (!s) return ""
+        if (s.endsWith("USDT") || s.endsWith("USDC")) return s
+        return s + "USDT"
+    }
+
+    function shortSym(sym) {
+        return String(sym || "").replace(/(USDT|USDC)$/, "")
+    }
+
+    function formatPrice(val) {
+        const n = Number(val)
+        if (!Number.isFinite(n) || n <= 0) return "--"
+        if (n >= 1000) {
+            return Math.round(n).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",")
+        }
+        if (n >= 100) return n.toFixed(1)
+        if (n >= 1) return n.toFixed(2)
+        if (n >= 0.01) return n.toFixed(4)
+        // Tiny positive prices: use 3 significant digits instead of truncating to 0.00000
+        const sig = Number(n.toPrecision(3))
+        if (sig >= 0.0001) return sig.toFixed(6).replace(/0+$/, "")
+        return sig.toExponential(2)
+    }
+
+    function toggleWatchSymbol(raw) {
+        const sym = normalizeSymbol(raw)
+        if (!sym) return
+        const list = tickerSymbols.slice()
+        const idx = list.indexOf(sym)
+        if (idx >= 0) {
+            list.splice(idx, 1)
+        } else {
+            if (list.length >= 8) return
+            list.push(sym)
+        }
+        saveSetting("tickerSymbols", list)
+    }
+
+    function addWatchSymbol(raw) {
+        const sym = normalizeSymbol(raw)
+        if (!sym) return false
+        const list = tickerSymbols.slice()
+        if (list.indexOf(sym) >= 0) return true
+        if (list.length >= 8) return false
+        list.push(sym)
+        saveSetting("tickerSymbols", list)
+        return true
+    }
+
+    // ==================== PREEMPTIVE ALERT STATE (PRIORITY 1, BOUNDED QUEUE) ====================
+    property bool alertActive: false
+    property string alertKind: "neutral"   // "up" | "down" | "notice" | "neutral"
+    property string alertTitle: ""
+    property string alertDetail: ""
+    property real alertRemainRatio: 1.0
+    property int alertDurationMs: 12000
+    property double alertEndMs: 0
+    property var alertQueue: []
+
+    readonly property color alertAccentColor: {
+        if (alertKind === "up") return "#30d158"
+        if (alertKind === "down") return "#ff453a"
+        if (alertKind === "notice") return Theme.primary
+        return Theme.surfaceText
+    }
+
+    function showAlertItem(item) {
+        alertKind = item.kind || "neutral"
+        alertTitle = String(item.title || "")
+        alertDetail = String(item.detail || "")
+        alertDurationMs = Math.max(4000, item.durationMs || 12000)
+        alertEndMs = Date.now() + alertDurationMs
+        alertRemainRatio = 1.0
+        alertActive = true
+        alertCountdownTimer.restart()
+        if (item.sendDesktop && kairosAlertNotify) {
+            const urg = (alertKind === "up" || alertKind === "down") ? "critical" : "normal"
+            Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urg, alertTitle, alertDetail])
+        }
+    }
+
+    function triggerPreemptAlert(kind, title, detail, durationMs, sendDesktop) {
+        const item = { kind: kind || "neutral", title: String(title || ""), detail: String(detail || ""), durationMs: durationMs || 12000, sendDesktop: !!sendDesktop }
+        if (alertActive) {
+            const q = alertQueue.slice()
+            if (q.length < 3) {
+                q.push(item)
+                alertQueue = q
+            }
+            return
+        }
+        showAlertItem(item)
+    }
+
+    function dismissAlert() {
+        alertCountdownTimer.stop()
+        if (alertQueue.length > 0) {
+            const q = alertQueue.slice()
+            const next = q.shift()
+            alertQueue = q
+            showAlertItem(next)
+            return
+        }
+        alertActive = false
+        alertRemainRatio = 0
+    }
+
+    function dismissAllAlerts() {
+        alertQueue = []
+        alertCountdownTimer.stop()
+        alertActive = false
+        alertRemainRatio = 0
+    }
+
+    Timer {
+        id: alertCountdownTimer
+        interval: 100
+        repeat: true
+        running: false
+        onTriggered: {
+            const left = root.alertEndMs - Date.now()
+            if (left <= 0) {
+                root.dismissAlert()
+            } else {
+                root.alertRemainRatio = Math.max(0, Math.min(1, left / root.alertDurationMs))
+            }
+        }
+    }
+
+    // ==================== SIMULATION STATE (E2E ONLY, OFF BY DEFAULT) ====================
     property bool simActive: false
+    property bool simPlaying: false
     property string simLyric: ""
     property string simTrackTitle: ""
     property string simTrackArtist: ""
-    property string simKairosState: ""
-    property real simKairosRet60: 0
-    property real simKairosRet300: 0
-    property real simKairosUpBreadth: 0.5
-    property real simKairosDownBreadth: 0.5
-    property var simKairosEvents: []
-    property var simKairosNotices: []
 
     // ==================== CLOCK & PERPETUAL CALENDAR STATE ====================
     property var nowDate: new Date()
@@ -76,15 +241,12 @@ PluginComponent {
         let m = calMonth + delta
         while (m < 1) { m += 12; y -= 1 }
         while (m > 12) { m -= 12; y += 1 }
-        if (y < 1900) { y = 1900; m = 1 }
-        if (y > 2100) { y = 2100; m = 12 }
-        calYear = y
+        calYear = Math.max(1900, Math.min(2100, y))
         calMonth = m
     }
 
     function calMoveYear(delta) {
-        const y = Math.max(1900, Math.min(2100, calYear + delta))
-        calYear = y
+        calYear = Math.max(1900, Math.min(2100, calYear + delta))
     }
 
     function calResetToday() {
@@ -98,11 +260,7 @@ PluginComponent {
     }
 
     function calSelect(y, m, d) {
-        calYear = y
-        calMonth = m
-        selYear = y
-        selMonth = m
-        selDay = d
+        calYear = y; calMonth = m; selYear = y; selMonth = m; selDay = d
     }
 
     Timer {
@@ -111,12 +269,14 @@ PluginComponent {
         running: true
         onTriggered: {
             const d = new Date()
-            root.nowDate = d
+            if (d.getMinutes() !== root.nowDate.getMinutes() || d.getDate() !== root.nowDate.getDate()) {
+                root.nowDate = d
+            }
         }
     }
 
-    // ==================== MUSIC & LIVE SYNCED LYRICS STATE ====================
-    property int mainTab: 0         // 0=音乐, 1=Kairos, 2=万年历, 3=开关
+    // ==================== MUSIC & LIVE SYNCED LYRICS (ONLY ON BAR WHEN PLAYING!) ====================
+    property int mainTab: 0         // 0=音乐, 1=行情, 2=日历, 3=开关
     property int musicSubTab: 0     // 0=搜索, 1=我喜欢, 2=台词, 3=账号
     property string searchQuery: ""
     property var searchResults: []
@@ -133,36 +293,49 @@ PluginComponent {
     property int qqmPosMs: 0
     property int qqmDurMs: 0
 
-    // Synced lyrics
     property var lyricLines: []
     property int currentLyricIdx: -1
     property string loadedLyricMid: ""
     property string lastMprisLyricKey: ""
 
     readonly property var mpris: MprisController.activePlayer
-    readonly property bool isPlaying: simActive ? true : (qqmPlaying || (mpris !== null && mpris.isPlaying))
-    readonly property bool hasTrack: simActive || currentQqmTrack !== null || (mpris !== null && (mpris.trackTitle || "").length > 0)
+    readonly property bool mprisPlaying: mpris !== null && mpris.isPlaying
+    // Strictly select active playback source so a paused qqm track never hijacks an active MPRIS player
+    readonly property bool useQqmSource: qqmPlaying || (!mprisPlaying && currentQqmTrack !== null)
+    readonly property bool isPlaying: simActive ? simPlaying : (qqmPlaying || mprisPlaying)
+    readonly property bool hasTrack: (simActive && simTrackTitle.length > 0)
+        || (useQqmSource && currentQqmTrack !== null)
+        || (mpris !== null && (mpris.trackTitle || "").length > 0)
+
+    // Strict mutually exclusive bar priority mode: alert > music (playing only) > ticker > idle
+    readonly property string barMode: {
+        if (alertActive) return "alert"
+        if (showMusic && isPlaying) return "music"
+        if (showTicker && tickerSymbols.length > 0) return "ticker"
+        return "idle"
+    }
+    readonly property bool musicBarVisible: barMode === "music"
 
     readonly property string trackTitle: {
         if (simActive && simTrackTitle.length > 0) return simTrackTitle
-        if (currentQqmTrack && currentQqmTrack.name) return currentQqmTrack.name
+        if (useQqmSource && currentQqmTrack && currentQqmTrack.name) return currentQqmTrack.name
         if (mpris && mpris.trackTitle) return mpris.trackTitle
         return ""
     }
     readonly property string trackArtist: {
         if (simActive && simTrackArtist.length > 0) return simTrackArtist
-        if (currentQqmTrack) return currentQqmTrack.singers || currentQqmTrack.singer || ""
+        if (useQqmSource && currentQqmTrack) return currentQqmTrack.singers || currentQqmTrack.singer || ""
         if (mpris && mpris.trackArtist) return mpris.trackArtist
         return ""
     }
     readonly property string trackArt: {
-        if (currentQqmTrack) return currentQqmTrack.cover || currentQqmTrack.cover_url || ""
+        if (useQqmSource && currentQqmTrack) return currentQqmTrack.cover || currentQqmTrack.cover_url || ""
         if (mpris && mpris.trackArtUrl) return mpris.trackArtUrl
         return ""
     }
     readonly property real trackProgress: {
         if (simActive) return 0.44
-        if (currentQqmTrack && qqmDurMs > 0) return Math.min(1, Math.max(0, qqmPosMs / qqmDurMs))
+        if (useQqmSource && currentQqmTrack && qqmDurMs > 0) return Math.min(1, Math.max(0, qqmPosMs / qqmDurMs))
         if (mpris && mpris.length > 0) return Math.min(1, Math.max(0, mpris.position / mpris.length))
         return 0
     }
@@ -180,7 +353,7 @@ PluginComponent {
     }
 
     onTrackTitleChanged: {
-        if (simActive || currentQqmTrack || !mpris || !trackTitle) return
+        if (simActive || useQqmSource || !mpris || !trackTitle) return
         const key = trackTitle + "|" + trackArtist
         if (key === lastMprisLyricKey) return
         lastMprisLyricKey = key
@@ -195,7 +368,7 @@ PluginComponent {
     Timer {
         interval: 400
         repeat: true
-        running: !root.simActive && root.showMusic && root.showLyrics && !root.currentQqmTrack && root.mpris !== null && root.mpris.isPlaying && root.lyricLines.length > 0
+        running: !root.simActive && root.surfaceLive && (root.musicBarVisible || root.interactionActive) && root.showLyrics && !root.useQqmSource && root.mprisPlaying && root.lyricLines.length > 0
         onTriggered: {
             if (root.mpris && root.mpris.position !== undefined) {
                 root.updateCurrentLyric(Number(root.mpris.position) * 1000)
@@ -203,20 +376,20 @@ PluginComponent {
         }
     }
 
-    // Smooth 3-bar subtle waveform (0% CPU when paused or disabled)
+    // Smooth 3-bar waveform (0% CPU when hidden, preempted, or surface is not live)
     property real wavePhase: 0
     Timer {
         interval: 100
         repeat: true
-        running: root.isPlaying && root.showMusic && root.showVisualizer
+        running: root.surfaceLive && root.musicBarVisible && root.showVisualizer
         onTriggered: root.wavePhase = (root.wavePhase + 0.38) % 628.0
     }
 
-    // Poll qqm daemon status
+    // Adaptive qqm daemon polling (fast while playing, lazy when idle)
     Timer {
-        interval: root.qqmPlaying ? 600 : 2500
+        interval: root.qqmPlaying ? 650 : (root.interactionActive ? 2000 : 4000)
         repeat: true
-        running: !root.simActive && root.showMusic
+        running: !root.simActive && root.surfaceLive && (root.showMusic || root.interactionActive)
         onTriggered: {
             if (!statusProc.running) statusProc.running = true
         }
@@ -245,7 +418,44 @@ PluginComponent {
         lyricProc.running = true
     }
 
-    // ==================== KAIROS REALTIME MARKET PULSE (ZERO EMOJI) ====================
+    // ==================== MINIMAL TICKER & KAIROS ANOMALY STATE ====================
+    property var tickerPrices: ({})
+    property string tickerSource: ""
+    property string tickerUpdatedAt: ""
+    property bool tickerOk: true
+    property int tickerCycleIdx: 0
+
+    // Rotate displayed ticker pair smoothly when > visible slot count (only when ticker mode is active)
+    readonly property int tickerVisibleCount: {
+        if (barMode !== "ticker" || tickerSymbols.length === 0) return 0
+        return Math.min(2, tickerSymbols.length)
+    }
+
+    readonly property var barTickerPairs: {
+        const syms = tickerSymbols
+        const cnt = tickerVisibleCount
+        if (cnt === 0 || syms.length === 0) return []
+        const out = []
+        const start = syms.length > cnt ? (tickerCycleIdx % syms.length) : 0
+        for (let i = 0; i < cnt; i++) {
+            const sym = syms[(start + i) % syms.length]
+            out.push({
+                symbol: sym,
+                label: shortSym(sym),
+                price: root.tickerOk ? formatPrice(tickerPrices[sym]) : "--"
+            })
+        }
+        return out
+    }
+
+    Timer {
+        interval: 5500
+        repeat: true
+        running: root.surfaceLive && root.barMode === "ticker" && root.tickerSymbols.length > root.tickerVisibleCount && root.tickerVisibleCount > 0
+        onTriggered: root.tickerCycleIdx = (root.tickerCycleIdx + 1) % Math.max(1, root.tickerSymbols.length)
+    }
+
+    // Kairos background anomaly monitor (NEVER permanently pinned on bar — preempts only on new anomaly!)
     property string kairosState: "OFFLINE"
     property real kairosRet60: 0
     property real kairosRet300: 0
@@ -258,60 +468,21 @@ PluginComponent {
     property var kairosNotices: []
     property string lastEventTs: ""
     property string lastNoticeId: ""
-    property bool kairosAlertFlash: false
     property bool kairosInitialized: false
 
-    readonly property string effKairosState: (simActive && simKairosState.length > 0) ? simKairosState : kairosState
-    readonly property real effKairosRet60: (simActive && simKairosState.length > 0) ? simKairosRet60 : kairosRet60
-    readonly property real effKairosRet300: (simActive && simKairosState.length > 0) ? simKairosRet300 : kairosRet300
-    readonly property real effKairosUpBreadth: (simActive && simKairosState.length > 0) ? simKairosUpBreadth : kairosUpBreadth
-    readonly property real effKairosDownBreadth: (simActive && simKairosState.length > 0) ? simKairosDownBreadth : kairosDownBreadth
-    readonly property var effKairosEvents: (simActive && simKairosEvents.length > 0) ? simKairosEvents : kairosEvents
-    readonly property var effKairosNotices: (simActive && simKairosNotices.length > 0) ? simKairosNotices : kairosNotices
-
-    readonly property bool kairosIsImpulse: effKairosState === "IMPULSE_UP" || effKairosState === "IMPULSE_DOWN"
-
-    // Clean institutional formatting — strictly ZERO emoji
-    readonly property string kairosPillText: {
-        if (effKairosState === "OFFLINE") return "离线"
-        const sign = effKairosRet60 >= 0 ? "+" : ""
-        return sign + effKairosRet60.toFixed(2) + "%"
-    }
-
+    readonly property bool kairosIsImpulse: kairosState === "IMPULSE_UP" || kairosState === "IMPULSE_DOWN"
     readonly property string kairosStateCn: {
-        if (effKairosState === "IMPULSE_UP") return "上冲异动"
-        if (effKairosState === "IMPULSE_DOWN") return "下杀异动"
-        if (effKairosState === "DECAY") return "异动回落"
-        if (effKairosState === "QUIET") return "行情平稳"
+        if (kairosState === "IMPULSE_UP") return "上冲异动"
+        if (kairosState === "IMPULSE_DOWN") return "下杀异动"
+        if (kairosState === "DECAY") return "异动回落"
+        if (kairosState === "QUIET") return "行情平稳"
         return "未连接"
     }
-
-    readonly property color kairosDotColor: {
-        if (effKairosState === "IMPULSE_UP") return "#30d158"
-        if (effKairosState === "IMPULSE_DOWN") return "#ff453a"
-        if (effKairosState === "DECAY") return "#f5a524"
-        if (effKairosState === "QUIET") return effKairosRet60 > 0.005 ? "#30d158" : (effKairosRet60 < -0.005 ? "#ff453a" : Theme.surfaceVariantText)
-        return Theme.surfaceVariantText
-    }
-
-    readonly property color kairosValueColor: {
-        if (effKairosState === "IMPULSE_UP") return "#30d158"
-        if (effKairosState === "IMPULSE_DOWN") return "#ff453a"
-        if (effKairosState === "DECAY") return "#f5a524"
-        if (effKairosState === "QUIET") return effKairosRet60 > 0.005 ? "#30d158" : (effKairosRet60 < -0.005 ? "#ff453a" : Theme.widgetTextColor)
-        return Theme.surfaceVariantText
-    }
-
-    Timer {
-        id: flashResetTimer
-        interval: 10000
-        repeat: false
-        onTriggered: root.kairosAlertFlash = false
-    }
-
-    function sendDesktopAlert(title, body, urgency) {
-        if (!kairosAlertNotify) return
-        Quickshell.execDetached(["notify-send", "-a", "行情", "-u", urgency || "normal", title, body])
+    readonly property color kairosStateColor: {
+        if (kairosState === "IMPULSE_UP") return "#30d158"
+        if (kairosState === "IMPULSE_DOWN") return "#ff453a"
+        if (kairosState === "DECAY") return "#f5a524"
+        return Theme.surfaceText
     }
 
     function focusKairosApp() {
@@ -321,17 +492,153 @@ PluginComponent {
         ])
     }
 
+    // ==================== PERSISTENT DATA WORKER (ZERO FORK CHURN) ====================
+    property int workerRestartDelayMs: 2000
+    property string lastWorkerError: ""
+    readonly property string workerScriptPath: {
+        const home = Quickshell.env("HOME") || ""
+        return home + "/.config/dms/plugins/QQMusicIsland/island-data.mjs"
+    }
+
+    function scheduleWorkerRestart() {
+        if (root._destroying || workerRestartTimer.running) return
+        workerRestartTimer.interval = root.workerRestartDelayMs
+        root.workerRestartDelayMs = Math.min(30000, root.workerRestartDelayMs * 2)
+        workerRestartTimer.restart()
+    }
+
+    function pushWorkerConfig() {
+        if (!dataWorker.running) return
+        try {
+            const payload = JSON.stringify({
+                cmd: "config",
+                symbols: root.tickerSymbols,
+                tickerEnabled: root.showTicker,
+                kairosEnabled: root.kairosAlertNotify || root.interactionActive
+            }) + "\n"
+            dataWorker.write(payload)
+        } catch (_) {}
+    }
+
+    function handleWorkerMessage(line) {
+        if (!line || line.trim().length === 0) return
+        try {
+            const msg = JSON.parse(line)
+            // Only reset backoff once valid data actually flows from the worker
+            root.workerRestartDelayMs = 2000
+            root.lastWorkerError = ""
+            if (msg.type === "ticker") {
+                root.tickerOk = !!msg.ok
+                root.tickerSource = String(msg.source || "")
+                if (msg.ok && msg.updatedAt) root.tickerUpdatedAt = String(msg.updatedAt)
+                if (msg.prices && typeof msg.prices === "object") {
+                    root.tickerPrices = msg.prices
+                }
+            } else if (msg.type === "kairos") {
+                root.kairosState = String(msg.state || "OFFLINE")
+                root.kairosRet60 = Number(msg.ret60 || 0)
+                root.kairosRet300 = Number(msg.ret300 || 0)
+                root.kairosZ60 = Number(msg.z60 || 0)
+                root.kairosUpBreadth = Number(msg.upBreadth || 0)
+                root.kairosDownBreadth = Number(msg.downBreadth || 0)
+                root.kairosSymbols = Number(msg.symbols || 0)
+                root.kairosUpdatedAt = String(msg.updatedAt || "")
+                root.kairosEvents = Array.isArray(msg.events) ? msg.events : []
+                root.kairosNotices = Array.isArray(msg.notices) ? msg.notices : []
+
+                const newestEv = root.kairosEvents.length > 0 ? root.kairosEvents[0] : null
+                const newestNotice = root.kairosNotices.length > 0 ? root.kairosNotices[0] : null
+
+                if (root.kairosInitialized && root.kairosAlertNotify) {
+                    if (newestEv && newestEv.rawTs && newestEv.rawTs !== root.lastEventTs) {
+                        const isDown = newestEv.direction === "DOWN"
+                        const dirCn = isDown ? "下杀" : "上冲"
+                        const sign = newestEv.ret60 >= 0 ? "+" : ""
+                        const lead = newestEv.leaders && newestEv.leaders.length > 0
+                            ? (" · " + newestEv.leaders.slice(0, 2).join(" / "))
+                            : ""
+                        root.triggerPreemptAlert(
+                            isDown ? "down" : "up",
+                            dirCn + " " + sign + newestEv.ret60.toFixed(2) + "%" + lead,
+                            "BTC " + (newestEv.btc >= 0 ? "+" : "") + newestEv.btc.toFixed(2) + "% · ETH " + (newestEv.eth >= 0 ? "+" : "") + newestEv.eth.toFixed(2) + "%",
+                            12000,
+                            true
+                        )
+                    }
+                    // Independent check: simultaneous notice is enqueued instead of silently marked read
+                    if (newestNotice && newestNotice.id && newestNotice.id !== root.lastNoticeId) {
+                        const sign = newestNotice.pct >= 0 ? "+" : ""
+                        const pctStr = newestNotice.pct !== 0 ? (" " + sign + newestNotice.pct.toFixed(2) + "%") : ""
+                        root.triggerPreemptAlert(
+                            newestNotice.pct < 0 ? "down" : (newestNotice.pct > 0 ? "up" : "notice"),
+                            shortSym(newestNotice.symbol) + pctStr + (newestNotice.summary ? (" · " + newestNotice.summary) : ""),
+                            newestNotice.summary || "触发异动条件",
+                            12000,
+                            true
+                        )
+                    }
+                }
+
+                if (newestEv && newestEv.rawTs) root.lastEventTs = newestEv.rawTs
+                if (newestNotice && newestNotice.id) root.lastNoticeId = newestNotice.id
+                root.kairosInitialized = true
+            }
+        } catch (_) {}
+    }
+
+    Process {
+        id: dataWorker
+        command: ["node", root.workerScriptPath]
+        stdinEnabled: true
+        running: true
+        stdout: SplitParser {
+            onRead: line => root.handleWorkerMessage(line)
+        }
+        stderr: SplitParser {
+            onRead: line => {
+                if (line && line.trim().length > 0) {
+                    root.lastWorkerError = String(line).slice(0, 160)
+                }
+            }
+        }
+        onStarted: Qt.callLater(root.pushWorkerConfig)
+        onRunningChanged: {
+            if (!running && !root._destroying) {
+                root.scheduleWorkerRestart()
+            }
+        }
+        onExited: root.scheduleWorkerRestart()
+    }
+
     Timer {
-        interval: 8000
-        repeat: true
-        running: !root.simActive && (root.showKairos || root.kairosAlertNotify)
-        triggeredOnStart: true
+        id: workerRestartTimer
+        interval: 2000
+        repeat: false
         onTriggered: {
-            if (!kairosProc.running) kairosProc.running = true
+            if (!root._destroying && !dataWorker.running) dataWorker.running = true
         }
     }
 
-    // ==================== HELPER ACTIONS ====================
+    property bool _destroying: false
+    Component.onCompleted: {
+        Qt.callLater(refreshAccount)
+        Qt.callLater(pushWorkerConfig)
+    }
+    Component.onDestruction: {
+        _destroying = true
+        workerRestartTimer.stop()
+        alertCountdownTimer.stop()
+        dataWorker.running = false
+    }
+
+    onInteractionActiveChanged: {
+        if (interactionActive && alertActive) {
+            mainTab = 1
+            dismissAllAlerts()
+        }
+    }
+
+    // ==================== MUSIC HELPER ACTIONS ====================
     function isTrackLiked(id) { return !!likedIds[String(id)] }
 
     function setLikedLocal(id, val) {
@@ -426,8 +733,6 @@ PluginComponent {
         Quickshell.execDetached(["qqm", "ctl", act])
     }
 
-    Component.onCompleted: Qt.callLater(refreshAccount)
-
     // ==================== IPC FOR KEYBINDS & AUTOMATED E2E ====================
     IpcHandler {
         target: "island"
@@ -438,7 +743,6 @@ PluginComponent {
         }
         function open() { root.triggerPopout() }
         function close() { root.closePopout() }
-
         function setTab(idx: string) {
             const n = parseInt(idx)
             if (!isNaN(n) && n >= 0 && n <= 3) root.mainTab = n
@@ -447,80 +751,41 @@ PluginComponent {
             const n = parseInt(idx)
             if (!isNaN(n) && n >= 0 && n <= 3) root.musicSubTab = n
         }
-        function search(q: string) {
-            root.doSearch(q)
-        }
+        function search(q: string) { root.doSearch(q) }
         function calJump(ymd: string) {
             const p = String(ymd).split("-")
-            if (p.length === 3) {
-                root.calSelect(parseInt(p[0]), parseInt(p[1]), parseInt(p[2]))
-            }
+            if (p.length === 3) root.calSelect(parseInt(p[0]), parseInt(p[1]), parseInt(p[2]))
         }
-        function calReset() {
-            root.calResetToday()
-        }
+        function calReset() { root.calResetToday() }
         function setToggle(key: string, val: string) {
-            root.setSettingExplicit(key, val === "1" || val === "true")
+            root.saveSetting(key, val === "1" || val === "true")
         }
-        function simState(lyric: string, kState: string, ret60: string, ret300: string, upB: string, notifyFlag: string) {
+        function setSymbols(csv: string) {
+            const arr = String(csv || "").split(",").map(s => root.normalizeSymbol(s)).filter(Boolean)
+            root.saveSetting("tickerSymbols", arr)
+        }
+        function simMusic(playing: string, title: string, lyric: string) {
             root.simActive = true
-            root.simTrackTitle = "稻香"
+            root.simPlaying = (playing === "1" || playing === "true")
+            root.simTrackTitle = title || ""
             root.simTrackArtist = "周杰伦"
-            root.simLyric = lyric
-            root.simKairosState = kState
-            root.simKairosRet60 = parseFloat(ret60) || 0
-            root.simKairosRet300 = parseFloat(ret300) || 0
-            const ub = parseFloat(upB)
-            root.simKairosUpBreadth = isNaN(ub) ? 0.5 : ub
-            root.simKairosDownBreadth = Math.max(0, 1 - root.simKairosUpBreadth)
-            if (kState === "IMPULSE_UP") {
-                root.kairosAlertFlash = true
-                flashResetTimer.restart()
-                root.simKairosEvents = [
-                    { ts: "23:44", direction: "UP", ret60: root.simKairosRet60, z60: 3.12, btc: 0.64, eth: 0.91, leaders: ["SOLUSDT", "SUIUSDT", "DOGEUSDT"] },
-                    { ts: "23:18", direction: "DOWN", ret60: -0.58, z60: -2.41, btc: -0.42, eth: -0.55, leaders: ["XRPUSDT", "LINKUSDT"] }
-                ]
-                root.simKairosNotices = [
-                    { id: "sim-1", ts: "23:44", symbol: "SOLUSDT", summary: "5m 放量突破前高，资金净流入加速", pct: 2.34 },
-                    { id: "sim-2", ts: "23:39", symbol: "BTCUSDT", summary: "主动买盘占比升至 68%，基差走阔", pct: 0.64 }
-                ]
-                if (notifyFlag === "1") {
-                    root.sendDesktopAlert("行情上冲异动 +" + root.simKairosRet60.toFixed(2) + "%", "领涨 SOLUSDT / SUIUSDT · BTC +0.64%", "critical")
-                }
-            } else if (kState === "IMPULSE_DOWN") {
-                root.kairosAlertFlash = true
-                flashResetTimer.restart()
-                root.simKairosEvents = [
-                    { ts: "23:45", direction: "DOWN", ret60: root.simKairosRet60, z60: -3.45, btc: -0.82, eth: -1.14, leaders: ["ETHUSDT", "SOLUSDT", "PEPEUSDT"] },
-                    { ts: "23:44", direction: "UP", ret60: 0.86, z60: 3.12, btc: 0.64, eth: 0.91, leaders: ["SOLUSDT", "SUIUSDT"] }
-                ]
-                root.simKairosNotices = [
-                    { id: "sim-3", ts: "23:45", symbol: "ETHUSDT", summary: "1m 快速跌破日内均线，空头广度 84%", pct: -1.14 },
-                    { id: "sim-1", ts: "23:44", symbol: "SOLUSDT", summary: "5m 放量突破前高，资金净流入加速", pct: 2.34 }
-                ]
-                if (notifyFlag === "1") {
-                    root.sendDesktopAlert("行情下杀异动 " + root.simKairosRet60.toFixed(2) + "%", "领跌 ETHUSDT / SOLUSDT · BTC -0.82%", "critical")
-                }
-            } else if (kState === "DECAY") {
-                root.kairosAlertFlash = false
-            } else {
-                root.kairosAlertFlash = false
-            }
+            root.simLyric = lyric || ""
         }
+        function simAlert(kind: string, title: string, detail: string, notifyFlag: string) {
+            root.triggerPreemptAlert(kind, title, detail, 12000, notifyFlag === "1")
+        }
+        function dismissAlert() { root.dismissAllAlerts() }
         function clearSim() {
             root.simActive = false
+            root.simPlaying = false
             root.simLyric = ""
             root.simTrackTitle = ""
             root.simTrackArtist = ""
-            root.simKairosState = ""
-            root.simKairosEvents = []
-            root.simKairosNotices = []
-            root.kairosAlertFlash = false
-            if (!kairosProc.running) kairosProc.running = true
+            root.dismissAllAlerts()
         }
     }
 
-    // ==================== BACKEND PROCESSES ====================
+    // ==================== BACKEND MUSIC PROCESSES ====================
     Process {
         id: statusProc
         command: ["qqm", "ctl", "status", "--json"]
@@ -529,14 +794,16 @@ PluginComponent {
                 try {
                     const st = JSON.parse(text)
                     root.qqmPlaying = (st.status === "playing")
-                    root.qqmPosMs = st.position_ms || 0
-                    root.qqmDurMs = st.duration_ms || 0
+                    root.qqmPosMs = Number(st.position_ms || 0)
+                    root.qqmDurMs = Number(st.duration_ms || 0)
                     if (st.track && st.track.mid) {
                         if (!root.currentQqmTrack || root.currentQqmTrack.mid !== st.track.mid) {
                             root.currentQqmTrack = st.track
                             root.loadLyricsForMid(st.track.mid)
                         }
                         root.updateCurrentLyric(root.qqmPosMs)
+                    } else if (!root.qqmPlaying) {
+                        root.currentQqmTrack = null
                     }
                 } catch (_) {
                     root.qqmPlaying = false
@@ -571,73 +838,6 @@ PluginComponent {
                     root.updateCurrentLyric(root.qqmPosMs)
                 } catch (_) {
                     root.lyricLines = []
-                }
-            }
-        }
-    }
-
-    Process {
-        id: kairosProc
-        command: [
-            "node", "-e",
-            "const fs=require('fs'),os=require('os'),p=require('path');" +
-            "const dir=p.join(os.homedir(),'.local/share/kairos');" +
-            "function tailJsonl(file,n){try{const lines=fs.readFileSync(p.join(dir,file),'utf8').trim().split('\\n').filter(Boolean);return lines.slice(-n).map(l=>{try{return JSON.parse(l)}catch{return null}}).filter(Boolean)}catch{return []}}" +
-            "function hhmm(iso){if(!iso)return '';const d=new Date(iso);if(isNaN(d))return '';return String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')}" +
-            "const snaps=tailJsonl('market-pulse-snapshots.jsonl',1);" +
-            "const snap=snaps[0]||null;" +
-            "const evs=tailJsonl('market-pulse-events.jsonl',8).reverse().map(e=>({ts:hhmm(e.recorded_at),rawTs:e.recorded_at||'',direction:e.direction||'',ret60:Number(e.median_return_60s||0),z60:Number(e.median_z_60s||0),btc:Number(e.payload&&e.payload.btc_return_pct||0),eth:Number(e.payload&&e.payload.eth_return_pct||0),leaders:(e.payload&&(e.direction==='DOWN'?e.payload.laggards:e.payload.leaders)||[]).slice(0,3).map(x=>x.symbol)}));" +
-            "const notices=tailJsonl('notice-journal.jsonl',8).reverse().map(n=>({id:String(n.id||n.at||''),ts:hhmm(n.at),symbol:(n.payload&&n.payload.symbol)||'',summary:(n.payload&&n.payload.trigger_facts&&n.payload.trigger_facts.fact_summary)||'',pct:Number(n.payload&&n.payload.trigger_facts&&n.payload.trigger_facts.price_change_pct||0)}));" +
-            "const stale=snap&&snap.recorded_at?(Date.now()-new Date(snap.recorded_at).getTime()>180000):true;" +
-            "console.log(JSON.stringify({state:(!snap||stale)?'OFFLINE':(snap.state||'QUIET'),ret60:snap?Number(snap.median_return_60s||0):0,ret300:snap?Number(snap.median_return_300s||0):0,z60:snap?Number(snap.median_z_60s||0):0,upBreadth:snap?Number(snap.up_breadth_60s||0):0,downBreadth:snap?Number(snap.down_breadth_60s||0):0,symbols:snap?Number(snap.valid_symbols||0):0,updatedAt:snap?hhmm(snap.recorded_at):'',events:evs,notices:notices}));"
-        ]
-        stdout: StdioCollector {
-            onStreamFinished: {
-                try {
-                    const d = JSON.parse(text)
-                    root.kairosState = d.state || "OFFLINE"
-                    root.kairosRet60 = Number(d.ret60 || 0)
-                    root.kairosRet300 = Number(d.ret300 || 0)
-                    root.kairosZ60 = Number(d.z60 || 0)
-                    root.kairosUpBreadth = Number(d.upBreadth || 0)
-                    root.kairosDownBreadth = Number(d.downBreadth || 0)
-                    root.kairosSymbols = Number(d.symbols || 0)
-                    root.kairosUpdatedAt = d.updatedAt || ""
-                    root.kairosEvents = Array.isArray(d.events) ? d.events : []
-                    root.kairosNotices = Array.isArray(d.notices) ? d.notices : []
-
-                    const newestEv = root.kairosEvents.length > 0 ? root.kairosEvents[0] : null
-                    const newestNotice = root.kairosNotices.length > 0 ? root.kairosNotices[0] : null
-
-                    if (root.kairosInitialized) {
-                        if (newestEv && newestEv.rawTs && newestEv.rawTs !== root.lastEventTs) {
-                            root.kairosAlertFlash = true
-                            flashResetTimer.restart()
-                            const dirCn = newestEv.direction === "DOWN" ? "下杀异动" : "上冲异动"
-                            const sign = newestEv.ret60 >= 0 ? "+" : ""
-                            const lead = newestEv.leaders && newestEv.leaders.length > 0 ? (" · " + newestEv.leaders.join(" / ")) : ""
-                            root.sendDesktopAlert(
-                                "行情" + dirCn + " " + sign + newestEv.ret60.toFixed(2) + "%",
-                                "BTC " + (newestEv.btc >= 0 ? "+" : "") + newestEv.btc.toFixed(2) + "% · ETH " + (newestEv.eth >= 0 ? "+" : "") + newestEv.eth.toFixed(2) + "%" + lead,
-                                "critical"
-                            )
-                        }
-                        if (newestNotice && newestNotice.id && newestNotice.id !== root.lastNoticeId) {
-                            root.kairosAlertFlash = true
-                            flashResetTimer.restart()
-                            root.sendDesktopAlert(
-                                "行情提醒 · " + newestNotice.symbol,
-                                newestNotice.summary || "触发异动条件",
-                                "normal"
-                            )
-                        }
-                    }
-
-                    if (newestEv && newestEv.rawTs) root.lastEventTs = newestEv.rawTs
-                    if (newestNotice && newestNotice.id) root.lastNoticeId = newestNotice.id
-                    root.kairosInitialized = true
-                } catch (_) {
-                    root.kairosState = "OFFLINE"
                 }
             }
         }
@@ -757,29 +957,48 @@ PluginComponent {
         }
     }
 
-    // ==================== UNIFIED FIXED-WIDTH HORIZONTAL BAR PILL ====================
-    // Every enabled slot uses a strictly fixed width so live lyrics and Kairos ticks
-    // produce ZERO horizontal jitter or layout shift.
+    // ==================== TRUE iOS / macOS DYNAMIC ISLAND BAR PILL ====================
+    // Strictly mutually exclusive dynamic slot: alert > music (playing only) > ticker > idle
     horizontalBarPill: Component {
         Item {
             id: pillFrame
-            readonly property int clockSlotW: root.showClock ? 110 : 0
-            readonly property int musicSlotW: root.showMusic ? (root.showVisualizer ? 240 : 218) : 0
-            readonly property int kairosSlotW: root.showKairos ? 64 : 0
-            readonly property int sep1W: (root.showClock && (root.showMusic || root.showKairos)) ? 15 : 0
-            readonly property int sep2W: (root.showMusic && root.showKairos) ? 15 : 0
 
-            implicitWidth: Math.max(64, clockSlotW + sep1W + musicSlotW + sep2W + kairosSlotW + 12)
+            readonly property bool showAlertSlot: root.barMode === "alert"
+            readonly property bool showMusicSlot: root.barMode === "music"
+            readonly property bool showTickerSlot: root.barMode === "ticker"
+            readonly property bool anyActive: root.showClock || showAlertSlot || showMusicSlot || showTickerSlot
+
+            readonly property int clockSlotW: root.showClock ? 110 : 0
+            readonly property int alertSlotW: showAlertSlot ? 256 : 0
+            readonly property int tickerSlotW: showTickerSlot ? (root.barTickerPairs.length * 102) : 0
+            readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 236 : 214) : 0
+            readonly property int sep1W: (root.showClock && (showAlertSlot || showMusicSlot || showTickerSlot)) ? 14 : 0
+            readonly property int fallbackW: anyActive ? 0 : 40
+
+            implicitWidth: Math.max(48, clockSlotW + sep1W + alertSlotW + tickerSlotW + musicSlotW + fallbackW + 12)
             implicitHeight: Math.max(22, root.widgetThickness - 6)
             clip: true
 
             Behavior on implicitWidth {
-                NumberAnimation { duration: 180; easing.type: Easing.OutCubic }
+                NumberAnimation { duration: 220; easing.type: Easing.OutCubic }
             }
 
             Row {
                 anchors.centerIn: parent
                 spacing: 0
+
+                // Fallback minimal anchor when every bar module is OFF (prevents lockout)
+                Item {
+                    visible: !pillFrame.anyActive
+                    width: visible ? 40 : 0
+                    height: 22
+                    StyledText {
+                        anchors.centerIn: parent
+                        text: "灵动岛"
+                        color: Theme.surfaceVariantText
+                        font.pixelSize: 11
+                    }
+                }
 
                 // 1. Clock + Date (Fixed 110px)
                 Item {
@@ -808,10 +1027,10 @@ PluginComponent {
                     }
                 }
 
-                // Hairline Separator 1
+                // Hairline Separator
                 Item {
-                    visible: root.showClock && (root.showMusic || root.showKairos)
-                    width: visible ? 15 : 0
+                    visible: pillFrame.sep1W > 0
+                    width: visible ? 14 : 0
                     height: 22
                     Rectangle {
                         anchors.centerIn: parent
@@ -821,10 +1040,105 @@ PluginComponent {
                     }
                 }
 
-                // 2. Music + Fixed-Width Live Lyrics Slot (Fixed 240px / 218px)
+                // PRIORITY 1: Preemptive Anomaly Alert Banner (Fixed 256px, inset countdown bar)
                 Item {
-                    visible: root.showMusic
-                    width: visible ? (root.showVisualizer ? 240 : 218) : 0
+                    visible: pillFrame.showAlertSlot
+                    width: visible ? 256 : 0
+                    height: 22
+
+                    Rectangle {
+                        anchors.fill: parent
+                        anchors.topMargin: 1
+                        anchors.bottomMargin: 1
+                        radius: 10
+                        color: Theme.withAlpha(root.alertAccentColor, 0.18)
+                        border.width: 1
+                        border.color: Theme.withAlpha(root.alertAccentColor, 0.52)
+
+                        StyledText {
+                            anchors.verticalCenter: parent.verticalCenter
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            horizontalAlignment: Text.AlignHCenter
+                            text: root.alertTitle
+                            color: root.alertAccentColor
+                            font.pixelSize: 11
+                            font.weight: Font.Bold
+                            elide: Text.ElideRight
+                            maximumLineCount: 1
+                        }
+
+                        // Inset countdown bar cleanly inside the rounded pill corners
+                        Item {
+                            anchors.left: parent.left
+                            anchors.right: parent.right
+                            anchors.bottom: parent.bottom
+                            anchors.leftMargin: 10
+                            anchors.rightMargin: 10
+                            anchors.bottomMargin: 1
+                            height: 2
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                height: 2
+                                radius: 1
+                                width: parent.width * root.alertRemainRatio
+                                color: Theme.withAlpha(root.alertAccentColor, 0.85)
+                            }
+                        }
+                    }
+                }
+
+                // PRIORITY 3: Minimal Price-Only Watchlist Ticker (Fixed 102px per pair, zero emoji/dots)
+                Row {
+                    visible: pillFrame.showTickerSlot
+                    height: 22
+                    spacing: 0
+
+                    Repeater {
+                        model: root.barTickerPairs
+
+                        Item {
+                            required property var modelData
+                            required property int index
+                            width: 102
+                            height: 22
+                            clip: true
+
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 5
+
+                                StyledText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.label
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: 11
+                                    font.weight: Font.Medium
+                                    maximumLineCount: 1
+                                }
+
+                                StyledText {
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    text: modelData.price
+                                    color: root.tickerOk ? Theme.widgetTextColor : Theme.surfaceVariantText
+                                    font.pixelSize: 12
+                                    font.weight: Font.DemiBold
+                                    maximumLineCount: 1
+                                    elide: Text.ElideRight
+                                    width: Math.min(implicitWidth, 62)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // PRIORITY 2: Active Music + Live Lyrics (ONLY while playing, mutually exclusive with ticker)
+                Item {
+                    visible: pillFrame.showMusicSlot
+                    width: visible ? (root.showVisualizer ? 236 : 214) : 0
                     height: 22
 
                     Row {
@@ -832,7 +1146,6 @@ PluginComponent {
                         anchors.left: parent.left
                         spacing: 7
 
-                        // Minimal 20x20 rounded cover (pure geometric bars when idle — zero emoji)
                         Rectangle {
                             width: 20
                             height: 20
@@ -861,10 +1174,9 @@ PluginComponent {
                             }
                         }
 
-                        // Fixed 190px viewport with smooth auto-marquee for long lyrics
                         Item {
                             id: lyricViewport
-                            width: 190
+                            width: 186
                             height: 20
                             anchors.verticalCenter: parent.verticalCenter
                             clip: true
@@ -882,14 +1194,14 @@ PluginComponent {
                                 y: Math.round((parent.height - height) / 2)
                                 x: 0
                                 text: root.pillMusicText
-                                color: (root.isPlaying && root.showLyrics && root.currentLyricText.length > 0) ? Theme.primary : Theme.widgetTextColor
+                                color: (root.showLyrics && root.currentLyricText.length > 0) ? Theme.primary : Theme.widgetTextColor
                                 font.pixelSize: 12
-                                font.weight: root.hasTrack ? Font.DemiBold : Font.Normal
+                                font.weight: Font.DemiBold
                                 maximumLineCount: 1
 
                                 SequentialAnimation on x {
                                     id: marqueeAnim
-                                    running: lyricViewport.overflowPx > 4 && root.showMusic
+                                    running: root.surfaceLive && pillFrame.showMusicSlot && lyricViewport.overflowPx > 4
                                     loops: Animation.Infinite
                                     PropertyAction { value: 0 }
                                     PauseAnimation { duration: 1300 }
@@ -907,13 +1219,14 @@ PluginComponent {
                                 }
 
                                 onTextChanged: {
-                                    marqueeAnim.restart()
-                                    if (lyricViewport.overflowPx <= 4) x = 0
+                                    x = 0
+                                    if (root.surfaceLive && pillFrame.showMusicSlot && lyricViewport.overflowPx > 4) {
+                                        marqueeAnim.restart()
+                                    }
                                 }
                             }
                         }
 
-                        // Fixed 14px minimalist 3-bar audio indicator
                         Item {
                             visible: root.showVisualizer
                             width: visible ? 14 : 0
@@ -931,55 +1244,11 @@ PluginComponent {
                                         width: 2.2
                                         radius: 1.1
                                         anchors.verticalCenter: parent.verticalCenter
-                                        color: root.isPlaying ? Theme.primary : Theme.withAlpha(Theme.surfaceVariantText, 0.45)
-                                        height: root.isPlaying
-                                            ? (4 + 8 * (0.5 + 0.5 * Math.sin(root.wavePhase * (1.0 + index * 0.35) + index * 1.9)))
-                                            : (index === 1 ? 6 : 3.5)
+                                        color: Theme.primary
+                                        height: 4 + 8 * (0.5 + 0.5 * Math.sin(root.wavePhase * (1.0 + index * 0.35) + index * 1.9))
                                     }
                                 }
                             }
-                        }
-                    }
-                }
-
-                // Hairline Separator 2
-                Item {
-                    visible: root.showMusic && root.showKairos
-                    width: visible ? 15 : 0
-                    height: 22
-                    Rectangle {
-                        anchors.centerIn: parent
-                        width: 1
-                        height: 11
-                        color: Theme.withAlpha(Theme.surfaceText, 0.18)
-                    }
-                }
-
-                // 3. Market Pulse (Fixed 64px, zero dot, zero emoji)
-                Item {
-                    visible: root.showKairos
-                    width: visible ? 64 : 0
-                    height: 22
-
-                    Rectangle {
-                        anchors.fill: parent
-                        anchors.topMargin: 1
-                        anchors.bottomMargin: 1
-                        radius: 10
-                        color: (root.kairosIsImpulse || root.kairosAlertFlash)
-                            ? Theme.withAlpha(root.kairosDotColor, 0.18)
-                            : Theme.withAlpha(Theme.surfaceText, 0.06)
-                        border.width: 1
-                        border.color: (root.kairosIsImpulse || root.kairosAlertFlash)
-                            ? Theme.withAlpha(root.kairosDotColor, 0.48)
-                            : Theme.withAlpha(Theme.surfaceText, 0.09)
-
-                        StyledText {
-                            anchors.centerIn: parent
-                            text: root.kairosPillText
-                            color: root.kairosValueColor
-                            font.pixelSize: 11
-                            font.weight: (root.kairosIsImpulse || root.kairosAlertFlash) ? Font.Bold : Font.DemiBold
                         }
                     }
                 }
@@ -987,9 +1256,9 @@ PluginComponent {
         }
     }
 
-    // ==================== EXPANDED POPOUT (KISS · 424x486) ====================
+    // ==================== EXPANDED POPOUT (KISS · 424x496) ====================
     popoutWidth: 424
-    popoutHeight: 486
+    popoutHeight: 496
 
     popoutContent: Component {
         PopoutComponent {
@@ -999,14 +1268,14 @@ PluginComponent {
 
             Item {
                 width: parent.width
-                height: 468
+                height: 478
 
                 ColumnLayout {
                     anchors.fill: parent
                     anchors.margins: 10
                     spacing: 10
 
-                    // ---- Top Segmented Control (4 clean Chinese labels, zero icons/emojis) ----
+                    // Top Segmented Control
                     Rectangle {
                         Layout.fillWidth: true
                         Layout.preferredHeight: 34
@@ -1048,7 +1317,7 @@ PluginComponent {
                                         cursorShape: Qt.PointingHandCursor
                                         onClicked: {
                                             root.mainTab = modelData.idx
-                                            if (modelData.idx === 1 && !root.simActive && !kairosProc.running) kairosProc.running = true
+                                            if (modelData.idx === 1) root.pushWorkerConfig()
                                         }
                                     }
                                 }
@@ -1063,7 +1332,6 @@ PluginComponent {
                         visible: root.mainTab === 0
                         spacing: 9
 
-                        // Compact Now Playing Card
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 86
@@ -1125,7 +1393,7 @@ PluginComponent {
                                             Layout.fillWidth: true
                                             text: root.currentLyricText.length > 0
                                                 ? root.currentLyricText
-                                                : (root.trackArtist.length > 0 ? root.trackArtist : "搜索歌名或切到「我喜欢」播放")
+                                                : (root.trackArtist.length > 0 ? root.trackArtist : "仅播放时自动出现在顶栏")
                                             color: root.currentLyricText.length > 0 ? Theme.primary : Theme.surfaceVariantText
                                             font.pixelSize: 11
                                             elide: Text.ElideRight
@@ -1133,7 +1401,6 @@ PluginComponent {
                                         }
                                     }
 
-                                    // Clean geometric transport controls (Prev / Play-Pause / Next)
                                     Row {
                                         spacing: 4
 
@@ -1182,7 +1449,6 @@ PluginComponent {
                                     }
                                 }
 
-                                // Subtle progress hairline
                                 Rectangle {
                                     Layout.fillWidth: true
                                     Layout.preferredHeight: 3
@@ -1198,7 +1464,7 @@ PluginComponent {
                             }
                         }
 
-                        // Search Bar (KISS)
+                        // Search Bar
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 34
@@ -1300,7 +1566,7 @@ PluginComponent {
                             }
                         }
 
-                        // Track List (Search / Liked)
+                        // Track List
                         Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -1394,7 +1660,7 @@ PluginComponent {
                             }
                         }
 
-                        // Full Synced Lyrics View
+                        // Full Synced Lyrics
                         Item {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -1526,208 +1792,254 @@ PluginComponent {
                         }
                     }
 
-                    // ==================== TAB 1: KAIROS (ZERO EMOJI, INSTITUTIONAL) ====================
+                    // ==================== TAB 1: 行情（极简自选盯盘 + 异动提醒流） ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: root.mainTab === 1
-                        spacing: 10
+                        spacing: 9
 
-                        // Status Header
+                        // 1. Watchlist Picker Header & Custom Symbol Input
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            StyledText {
+                                text: "顶栏盯盘"
+                                color: Theme.surfaceText
+                                font.pixelSize: 12
+                                font.weight: Font.DemiBold
+                            }
+                            StyledText {
+                                Layout.fillWidth: true
+                                text: (root.tickerUpdatedAt ? ("更新 " + root.tickerUpdatedAt) : "") + (root.tickerSource ? (" · " + root.tickerSource.toUpperCase()) : "")
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: 10
+                            }
+                            StyledText {
+                                text: root.tickerSymbols.length + "/8"
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: 10
+                            }
+                        }
+
+                        // Preset Quick-Toggle Chips
+                        Flow {
+                            Layout.fillWidth: true
+                            spacing: 6
+
+                            Repeater {
+                                model: ["BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "HYPEUSDT", "DOGEUSDT", "NVDAUSDT", "TSLAUSDT"]
+
+                                Rectangle {
+                                    required property string modelData
+                                    readonly property bool selected: root.tickerSymbols.indexOf(modelData) >= 0
+                                    width: chipLbl.implicitWidth + 16
+                                    height: 24
+                                    radius: 7
+                                    color: selected ? Theme.withAlpha(Theme.primary, 0.22) : Theme.withAlpha(Theme.surfaceText, 0.05)
+                                    border.width: 1
+                                    border.color: selected ? Theme.withAlpha(Theme.primary, 0.50) : Theme.withAlpha(Theme.surfaceText, 0.08)
+
+                                    StyledText {
+                                        id: chipLbl
+                                        anchors.centerIn: parent
+                                        text: root.shortSym(modelData)
+                                        color: selected ? Theme.primary : Theme.surfaceVariantText
+                                        font.pixelSize: 11
+                                        font.weight: selected ? Font.DemiBold : Font.Normal
+                                    }
+
+                                    MouseArea {
+                                        anchors.fill: parent
+                                        cursorShape: Qt.PointingHandCursor
+                                        onClicked: root.toggleWatchSymbol(modelData)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Custom Symbol Input
                         Rectangle {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 48
-                            radius: 12
-                            color: root.kairosIsImpulse
-                                ? Theme.withAlpha(root.kairosDotColor, 0.14)
-                                : Theme.withAlpha(Theme.surfaceText, 0.05)
+                            Layout.preferredHeight: 32
+                            radius: 9
+                            color: Theme.withAlpha(Theme.surfaceText, 0.06)
                             border.width: 1
-                            border.color: root.kairosIsImpulse
-                                ? Theme.withAlpha(root.kairosDotColor, 0.42)
-                                : Theme.withAlpha(Theme.surfaceText, 0.08)
+                            border.color: symInput.activeFocus ? Theme.primary : Theme.withAlpha(Theme.surfaceText, 0.09)
 
                             RowLayout {
                                 anchors.fill: parent
-                                anchors.leftMargin: 12
-                                anchors.rightMargin: 10
-                                spacing: 8
+                                anchors.leftMargin: 10
+                                anchors.rightMargin: 6
+                                spacing: 6
 
-                                ColumnLayout {
+                                Item {
                                     Layout.fillWidth: true
-                                    spacing: 1
+                                    Layout.fillHeight: true
+
+                                    TextInput {
+                                        id: symInput
+                                        anchors.fill: parent
+                                        verticalAlignment: TextInput.AlignVCenter
+                                        color: Theme.surfaceText
+                                        selectionColor: Theme.primary
+                                        font.pixelSize: 11
+                                        clip: true
+                                        onAccepted: {
+                                            if (root.addWatchSymbol(text)) text = ""
+                                        }
+                                    }
 
                                     StyledText {
-                                        text: root.kairosStateCn
-                                        color: root.kairosIsImpulse ? root.kairosDotColor : Theme.surfaceText
-                                        font.pixelSize: 13
-                                        font.weight: Font.DemiBold
-                                    }
-                                    StyledText {
-                                        text: (root.kairosSymbols > 0 ? (root.kairosSymbols + " 标的") : "实时脉冲监控") + (root.kairosUpdatedAt ? (" · 更新 " + root.kairosUpdatedAt) : "")
-                                        color: Theme.surfaceVariantText
-                                        font.pixelSize: 10
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        text: "自定义交易对，如 SUI / XAUUSDT，回车添加"
+                                        color: Theme.withAlpha(Theme.surfaceVariantText, 0.72)
+                                        font.pixelSize: 11
+                                        visible: symInput.text.length === 0
                                     }
                                 }
 
                                 Rectangle {
-                                    Layout.preferredWidth: 56
-                                    Layout.preferredHeight: 26
-                                    radius: 7
-                                    color: Theme.withAlpha(Theme.surfaceText, 0.09)
-                                    StyledText {
-                                        anchors.centerIn: parent
-                                        text: "打开"
-                                        color: Theme.surfaceText
-                                        font.pixelSize: 11
-                                        font.weight: Font.DemiBold
-                                    }
+                                    Layout.preferredWidth: 42
+                                    Layout.preferredHeight: 22
+                                    radius: 6
+                                    color: Theme.withAlpha(Theme.primary, 0.18)
+                                    StyledText { anchors.centerIn: parent; text: "添加"; color: Theme.primary; font.pixelSize: 10; font.weight: Font.DemiBold }
                                     MouseArea {
                                         anchors.fill: parent
                                         cursorShape: Qt.PointingHandCursor
-                                        onClicked: root.focusKairosApp()
+                                        onClicked: {
+                                            if (root.addWatchSymbol(symInput.text)) symInput.text = ""
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        // 3 Minimal Bento Metric Cards
+                        // Live Watchlist Prices
+                        Item {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: Math.min(116, Math.max(38, root.tickerSymbols.length * 36))
+
+                            ListView {
+                                id: watchListView
+                                anchors.fill: parent
+                                clip: true
+                                spacing: 4
+                                model: root.tickerSymbols
+
+                                delegate: Rectangle {
+                                    required property string modelData
+                                    width: watchListView.width
+                                    height: 32
+                                    radius: 8
+                                    color: Theme.withAlpha(Theme.surfaceText, 0.04)
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 10
+                                        anchors.rightMargin: 8
+                                        spacing: 8
+
+                                        StyledText {
+                                            text: root.shortSym(modelData)
+                                            color: Theme.surfaceText
+                                            font.pixelSize: 12
+                                            font.weight: Font.DemiBold
+                                        }
+                                        StyledText {
+                                            Layout.fillWidth: true
+                                            text: modelData
+                                            color: Theme.surfaceVariantText
+                                            font.pixelSize: 10
+                                        }
+                                        StyledText {
+                                            text: root.formatPrice(root.tickerPrices[modelData])
+                                            color: Theme.surfaceText
+                                            font.pixelSize: 12
+                                            font.weight: Font.Bold
+                                        }
+                                        Rectangle {
+                                            Layout.preferredWidth: 20
+                                            Layout.preferredHeight: 20
+                                            radius: 6
+                                            color: rmMa.containsMouse ? Theme.withAlpha("#ff453a", 0.20) : "transparent"
+                                            StyledText { anchors.centerIn: parent; text: "×"; color: Theme.surfaceVariantText; font.pixelSize: 13 }
+                                            MouseArea {
+                                                id: rmMa
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: root.toggleWatchSymbol(modelData)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            StyledText {
+                                anchors.centerIn: parent
+                                visible: root.tickerSymbols.length === 0
+                                text: "点击上方标签选择要常驻顶栏盯盘的交易对"
+                                color: Theme.surfaceVariantText
+                                font.pixelSize: 11
+                            }
+                        }
+
+                        // Divider
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.preferredHeight: 1
+                            color: Theme.withAlpha(Theme.surfaceText, 0.08)
+                        }
+
+                        // 2. Anomaly Feed (Preempts bar only when anomaly fires)
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 8
 
-                            // 60s Median
-                            Rectangle {
+                            ColumnLayout {
                                 Layout.fillWidth: true
-                                Layout.preferredHeight: 62
-                                radius: 10
-                                color: Theme.withAlpha(Theme.surfaceText, 0.05)
-                                border.width: 1
-                                border.color: Theme.withAlpha(Theme.surfaceText, 0.07)
-
-                                ColumnLayout {
-                                    anchors.centerIn: parent
-                                    spacing: 3
-                                    StyledText {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: "60s 中位"
-                                        color: Theme.surfaceVariantText
-                                        font.pixelSize: 10
-                                    }
-                                    StyledText {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: (root.effKairosRet60 >= 0 ? "+" : "") + root.effKairosRet60.toFixed(2) + "%"
-                                        color: root.effKairosRet60 > 0.005 ? "#30d158" : (root.effKairosRet60 < -0.005 ? "#ff453a" : Theme.surfaceText)
-                                        font.pixelSize: 15
-                                        font.weight: Font.Bold
-                                    }
+                                spacing: 1
+                                StyledText {
+                                    text: "异动提醒 · " + root.kairosStateCn
+                                    color: root.kairosIsImpulse ? root.kairosStateColor : Theme.surfaceText
+                                    font.pixelSize: 12
+                                    font.weight: Font.DemiBold
+                                }
+                                StyledText {
+                                    text: "有新异动时临时抢占灵动岛 12 秒，平时不常驻"
+                                    color: Theme.surfaceVariantText
+                                    font.pixelSize: 10
                                 }
                             }
 
-                            // 5m Median
                             Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 62
-                                radius: 10
-                                color: Theme.withAlpha(Theme.surfaceText, 0.05)
-                                border.width: 1
-                                border.color: Theme.withAlpha(Theme.surfaceText, 0.07)
-
-                                ColumnLayout {
-                                    anchors.centerIn: parent
-                                    spacing: 3
-                                    StyledText {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: "5m 中位"
-                                        color: Theme.surfaceVariantText
-                                        font.pixelSize: 10
-                                    }
-                                    StyledText {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: (root.effKairosRet300 >= 0 ? "+" : "") + root.effKairosRet300.toFixed(2) + "%"
-                                        color: root.effKairosRet300 > 0.005 ? "#30d158" : (root.effKairosRet300 < -0.005 ? "#ff453a" : Theme.surfaceText)
-                                        font.pixelSize: 15
-                                        font.weight: Font.Bold
-                                    }
-                                }
+                                Layout.preferredWidth: 52
+                                Layout.preferredHeight: 24
+                                radius: 7
+                                color: Theme.withAlpha(Theme.surfaceText, 0.09)
+                                StyledText { anchors.centerIn: parent; text: "打开"; color: Theme.surfaceText; font.pixelSize: 11; font.weight: Font.DemiBold }
+                                MouseArea { anchors.fill: parent; cursorShape: Qt.PointingHandCursor; onClicked: root.focusKairosApp() }
                             }
-
-                            // Breadth with intuitive visual split bar
-                            Rectangle {
-                                Layout.fillWidth: true
-                                Layout.preferredHeight: 62
-                                radius: 10
-                                color: Theme.withAlpha(Theme.surfaceText, 0.05)
-                                border.width: 1
-                                border.color: Theme.withAlpha(Theme.surfaceText, 0.07)
-
-                                ColumnLayout {
-                                    anchors.fill: parent
-                                    anchors.margins: 9
-                                    spacing: 5
-
-                                    StyledText {
-                                        Layout.alignment: Qt.AlignHCenter
-                                        text: "多空广度"
-                                        color: Theme.surfaceVariantText
-                                        font.pixelSize: 10
-                                    }
-
-                                    RowLayout {
-                                        Layout.fillWidth: true
-                                        StyledText {
-                                            text: Math.round(root.effKairosUpBreadth * 100) + "%"
-                                            color: "#30d158"
-                                            font.pixelSize: 11
-                                            font.weight: Font.DemiBold
-                                        }
-                                        Item { Layout.fillWidth: true }
-                                        StyledText {
-                                            text: Math.round(root.effKairosDownBreadth * 100) + "%"
-                                            color: "#ff453a"
-                                            font.pixelSize: 11
-                                            font.weight: Font.DemiBold
-                                        }
-                                    }
-
-                                    Rectangle {
-                                        Layout.fillWidth: true
-                                        Layout.preferredHeight: 4
-                                        radius: 2
-                                        color: Theme.withAlpha("#ff453a", 0.55)
-                                        Rectangle {
-                                            width: parent.width * Math.min(1, Math.max(0, root.effKairosUpBreadth))
-                                            height: parent.height
-                                            radius: 2
-                                            color: "#30d158"
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // Events Section
-                        StyledText {
-                            text: "近期异动"
-                            color: Theme.surfaceVariantText
-                            font.pixelSize: 11
-                            font.weight: Font.Medium
                         }
 
                         Item {
                             Layout.fillWidth: true
-                            Layout.preferredHeight: 110
+                            Layout.fillHeight: true
 
                             ListView {
                                 id: evList
                                 anchors.fill: parent
                                 clip: true
                                 spacing: 5
-                                model: root.effKairosEvents.slice(0, 4)
+                                model: root.kairosEvents.slice(0, 5)
 
                                 delegate: Rectangle {
                                     required property var modelData
                                     width: evList.width
-                                    height: 48
+                                    height: 44
                                     radius: 9
                                     color: Theme.withAlpha(Theme.surfaceText, 0.04)
 
@@ -1741,7 +2053,7 @@ PluginComponent {
                                         spacing: 8
 
                                         Rectangle {
-                                            Layout.preferredWidth: 38
+                                            Layout.preferredWidth: 36
                                             Layout.preferredHeight: 20
                                             radius: 5
                                             color: Theme.withAlpha(badgeColor, 0.16)
@@ -1785,100 +2097,21 @@ PluginComponent {
 
                             StyledText {
                                 anchors.centerIn: parent
-                                visible: root.effKairosEvents.length === 0
-                                text: "暂无市场异动"
-                                color: Theme.surfaceVariantText
-                                font.pixelSize: 11
-                            }
-                        }
-
-                        // Notices Section
-                        StyledText {
-                            text: "标的提醒"
-                            color: Theme.surfaceVariantText
-                            font.pixelSize: 11
-                            font.weight: Font.Medium
-                        }
-
-                        Item {
-                            Layout.fillWidth: true
-                            Layout.fillHeight: true
-
-                            ListView {
-                                id: noticeList
-                                anchors.fill: parent
-                                clip: true
-                                spacing: 5
-                                model: root.effKairosNotices.slice(0, 4)
-
-                                delegate: Rectangle {
-                                    required property var modelData
-                                    width: noticeList.width
-                                    height: 44
-                                    radius: 9
-                                    color: Theme.withAlpha(Theme.surfaceText, 0.04)
-
-                                    RowLayout {
-                                        anchors.fill: parent
-                                        anchors.leftMargin: 10
-                                        anchors.rightMargin: 10
-                                        spacing: 8
-
-                                        StyledText {
-                                            text: modelData.ts || ""
-                                            color: Theme.surfaceVariantText
-                                            font.pixelSize: 10
-                                        }
-
-                                        ColumnLayout {
-                                            Layout.fillWidth: true
-                                            spacing: 1
-                                            StyledText {
-                                                Layout.fillWidth: true
-                                                text: modelData.symbol || ""
-                                                color: Theme.surfaceText
-                                                font.pixelSize: 11
-                                                font.weight: Font.DemiBold
-                                                elide: Text.ElideRight
-                                            }
-                                            StyledText {
-                                                Layout.fillWidth: true
-                                                text: modelData.summary || ""
-                                                color: Theme.surfaceVariantText
-                                                font.pixelSize: 10
-                                                elide: Text.ElideRight
-                                            }
-                                        }
-
-                                        StyledText {
-                                            visible: modelData.pct !== 0
-                                            text: (modelData.pct >= 0 ? "+" : "") + Number(modelData.pct || 0).toFixed(2) + "%"
-                                            color: modelData.pct >= 0 ? "#30d158" : "#ff453a"
-                                            font.pixelSize: 11
-                                            font.weight: Font.DemiBold
-                                        }
-                                    }
-                                }
-                            }
-
-                            StyledText {
-                                anchors.centerIn: parent
-                                visible: root.effKairosNotices.length === 0
-                                text: "暂无标的提醒"
+                                visible: root.kairosEvents.length === 0
+                                text: "暂无市场异动记录"
                                 color: Theme.surfaceVariantText
                                 font.pixelSize: 11
                             }
                         }
                     }
 
-                    // ==================== TAB 2: 万年历（阳历 + 农历 + 节气 + 干支生肖） ====================
+                    // ==================== TAB 2: 日历（阳历 + 农历 + 节气 + 干支生肖） ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
                         visible: root.mainTab === 2
                         spacing: 10
 
-                        // Selected Day Neo-Traditional Minimalist Card
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.preferredHeight: 88
@@ -1893,7 +2126,6 @@ PluginComponent {
                                 anchors.rightMargin: 14
                                 spacing: 14
 
-                                // Large Gregorian Day Number
                                 StyledText {
                                     text: root.pad2(root.selDay)
                                     color: Theme.surfaceText
@@ -1901,14 +2133,12 @@ PluginComponent {
                                     font.weight: Font.Light
                                 }
 
-                                // Vertical Hairline
                                 Rectangle {
                                     Layout.preferredWidth: 1
                                     Layout.preferredHeight: 46
                                     color: Theme.withAlpha(Theme.surfaceText, 0.14)
                                 }
 
-                                // Lunar + GanZhi + Solar Term Details
                                 ColumnLayout {
                                     Layout.fillWidth: true
                                     spacing: 3
@@ -1962,7 +2192,6 @@ PluginComponent {
                             }
                         }
 
-                        // Perpetual Calendar Month/Year Controls
                         RowLayout {
                             Layout.fillWidth: true
                             spacing: 6
@@ -2012,7 +2241,6 @@ PluginComponent {
                             }
                         }
 
-                        // Perpetual Calendar Grid (Solar + Lunar / Solar Term / Festival)
                         Rectangle {
                             Layout.fillWidth: true
                             Layout.fillHeight: true
@@ -2116,7 +2344,7 @@ PluginComponent {
                         }
                     }
 
-                    // ==================== TAB 3: 开关 (KISS) ====================
+                    // ==================== TAB 3: 开关 (INSTANT REACTIVE + PERSISTED) ====================
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -2124,7 +2352,7 @@ PluginComponent {
                         spacing: 7
 
                         StyledText {
-                            text: "自由控制顶栏显示模块与提醒，关闭后即时隐藏"
+                            text: "自由控制顶栏显示模块与异动抢占，切换即时生效"
                             color: Theme.surfaceVariantText
                             font.pixelSize: 11
                         }
@@ -2132,11 +2360,11 @@ PluginComponent {
                         Repeater {
                             model: [
                                 { key: "showClock", title: "时间与日期", desc: "顶栏左侧固定槽位显示时钟与日期", def: true },
-                                { key: "showMusic", title: "音乐与播控", desc: "顶栏中间固定宽度显示封面与歌名", def: true },
+                                { key: "showTicker", title: "极简盯盘", desc: "顶栏常驻显示自选交易对实时价格（行情页自由增删）", def: true },
+                                { key: "showMusic", title: "播放时显示音乐", desc: "仅在播放音乐时展开，暂停自动收起", def: true },
                                 { key: "showLyrics", title: "实时台词", desc: "播放时优先展示同步歌词（超长平滑滚动）", def: true },
-                                { key: "showVisualizer", title: "声波指示", desc: "播放时显示三柱细微动态声波", def: true },
-                                { key: "showKairos", title: "行情脉冲", desc: "顶栏右侧固定槽位显示 60s 市场中位数", def: true },
-                                { key: "kairosAlertNotify", title: "行情异动通知", desc: "默认开启，检测到异动或提醒时弹出系统通知", def: true }
+                                { key: "showVisualizer", title: "声波指示", desc: "播放时显示三柱微动声波", def: true },
+                                { key: "kairosAlertNotify", title: "行情异动抢占与通知", desc: "检测到异动时临时抢占灵动岛 12 秒并弹出系统通知", def: true }
                             ]
 
                             Rectangle {
@@ -2175,7 +2403,6 @@ PluginComponent {
                                         }
                                     }
 
-                                    // Clean iOS-style switch
                                     Rectangle {
                                         Layout.preferredWidth: 40
                                         Layout.preferredHeight: 22

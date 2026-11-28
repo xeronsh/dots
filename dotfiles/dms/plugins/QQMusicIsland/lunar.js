@@ -1,7 +1,9 @@
 .pragma library
 
-// Chinese Perpetual Calendar (1900-2100): Lunar date, GanZhi, Zodiac, 24 Solar Terms, Festivals.
-// Pure JS, zero external dependencies, QML-native (.pragma library).
+// Chinese Perpetual Calendar (1900-01-31 to 2100-12-31):
+// - Lunar date from GB/T 33661-2017 table
+// - 24 Solar Terms solved astronomically via Meeus apparent solar longitude (CST UTC+8)
+// - GanZhi year/month, Zodiac, Traditional & Solar Festivals.
 
 var LUNAR_INFO = [
     0x04bd8,0x04ae0,0x0a570,0x054d5,0x0d260,0x0d950,0x16554,0x056a0,0x09ad0,0x055d2,
@@ -38,18 +40,12 @@ var LUNAR_DAYS = [
 ];
 var WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 
+// Ordered starting from 小寒 (285 deg) through 冬至 (270 deg)
 var SOLAR_TERMS = [
     "小寒", "大寒", "立春", "雨水", "惊蛰", "春分",
     "清明", "谷雨", "立夏", "小满", "芒种", "夏至",
     "小暑", "大暑", "立秋", "处暑", "白露", "秋分",
     "寒露", "霜降", "立冬", "小雪", "大雪", "冬至"
-];
-
-var TERM_INFO = [
-    0, 21208, 42467, 63836, 85337, 107014,
-    128867, 150921, 173149, 195551, 218072, 240693,
-    263343, 285989, 308563, 331033, 353350, 375494,
-    397447, 419210, 440795, 462224, 483532, 504758
 ];
 
 var SOLAR_FESTIVALS = {
@@ -74,6 +70,8 @@ var LUNAR_FESTIVALS = {
     "12-23": "小年"
 };
 
+var _termCache = {};
+
 function leapMonth(y) {
     return LUNAR_INFO[y - 1900] & 0xf;
 }
@@ -95,17 +93,69 @@ function lunarYearDays(y) {
     return sum + leapDays(y);
 }
 
+// Meeus Ch.25 apparent solar ecliptic longitude (degrees, 0..360) for Julian Ephemeris Day
+function apparentSolarLongitude(jde) {
+    var T = (jde - 2451545.0) / 36525.0;
+    var T2 = T * T;
+    var T3 = T2 * T;
+    var L0 = (280.46646 + 36000.76983 * T + 0.0003032 * T2) % 360;
+    if (L0 < 0) L0 += 360;
+    var M = (357.52911 + 35999.05029 * T - 0.0001537 * T2) * Math.PI / 180.0;
+    var C = (1.914602 - 0.004817 * T - 0.000014 * T2) * Math.sin(M)
+          + (0.019993 - 0.000101 * T) * Math.sin(2 * M)
+          + 0.000289 * Math.sin(3 * M);
+    var sunTrueLon = L0 + C;
+    var omega = (125.04 - 1934.136 * T) * Math.PI / 180.0;
+    var lambda = sunTrueLon - 0.00569 - 0.00478 * Math.sin(omega);
+    lambda = lambda % 360;
+    if (lambda < 0) lambda += 360;
+    return lambda;
+}
+
+// Approximate Delta-T (TT - UT) in seconds for 1900-2100 (Espenak & Meeus)
+function deltaTSec(y) {
+    if (y >= 2005 && y <= 2050) {
+        var t = y - 2000;
+        return 62.92 + 0.32217 * t + 0.005589 * t * t;
+    }
+    if (y > 2050) {
+        var u = (y - 1820) / 100.0;
+        return -20 + 32 * u * u - 0.5628 * (2150 - y);
+    }
+    var k = y - 1900;
+    return 0.63 * k;
+}
+
 function solarTermDay(y, n) {
-    var baseMs = Date.UTC(1900, 0, 6, 2, 5);
-    var ms = 31556925974.7 * (y - 1900) + TERM_INFO[n] * 60000 + baseMs;
-    // Convert UTC timestamp to China Standard Time (UTC+8)
-    var cst = new Date(ms + 8 * 3600 * 1000);
-    return {
+    var key = y + "-" + n;
+    if (_termCache[key]) return _termCache[key];
+
+    var targetLon = (285 + n * 15) % 360;
+    // Initial guess: ~Jan 6 + n * 15.2184 days
+    var approxUnixMs = Date.UTC(y, 0, 6, 0, 0, 0) + n * 15.218425 * 86400000;
+    var jde = approxUnixMs / 86400000.0 + 2440587.5;
+
+    for (var iter = 0; iter < 6; iter++) {
+        var lon = apparentSolarLongitude(jde);
+        var diff = targetLon - lon;
+        if (diff > 180) diff -= 360;
+        if (diff < -180) diff += 360;
+        jde += diff * (365.2422 / 360.0);
+        if (Math.abs(diff) < 1e-6) break;
+    }
+
+    // Convert JDE (TT) -> UTC -> China Standard Time (UTC+8)
+    var utJd = jde - deltaTSec(y) / 86400.0;
+    var cstMs = (utJd - 2440587.5) * 86400000.0 + 8 * 3600000.0;
+    var cst = new Date(cstMs);
+    var res = {
         year: cst.getUTCFullYear(),
         month: cst.getUTCMonth() + 1,
         day: cst.getUTCDate(),
         utcDayNum: Math.floor(Date.UTC(cst.getUTCFullYear(), cst.getUTCMonth(), cst.getUTCDate()) / 86400000)
     };
+    _termCache[key] = res;
+    return res;
 }
 
 function getSolarTerm(y, m, d) {
@@ -137,7 +187,6 @@ function ganZhiYear(ly) {
 }
 
 function ganZhiMonth(y, m, d) {
-    // Approximate solar-term based GanZhi month (starts at 立春 = month 1 / 寅月)
     var lichun = solarTermDay(y, 2);
     var cur = Math.floor(Date.UTC(y, m - 1, d) / 86400000);
     var gzY = cur < lichun.utcDayNum ? y - 1 : y;
@@ -157,17 +206,18 @@ function ganZhiMonth(y, m, d) {
 }
 
 function solarToLunar(y, m, d) {
-    if (y < 1900 || y > 2100) {
+    var offset = Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(1900, 0, 31)) / 86400000);
+    if (y < 1900 || y > 2100 || offset < 0) {
         return {
-            lunarYear: y, lunarMonth: m, lunarDay: d, isLeap: false,
-            monthCn: "", dayCn: "", gzYear: "", gzMonth: "", zodiac: "",
+            solarYear: y, solarMonth: m, solarDay: d,
+            lunarYear: y, lunarMonth: 0, lunarDay: 0, isLeap: false,
+            monthCn: "", dayCn: "", fullLunarCn: "--", gzYear: "", gzMonth: "", zodiac: "",
             term: "", festival: "", cellLabel: "", isHighlight: false,
             nextTerm: { name: "", days: 0 },
             weekdayCn: WEEKDAYS[new Date(y, m - 1, d).getDay()]
         };
     }
 
-    var offset = Math.floor((Date.UTC(y, m - 1, d) - Date.UTC(1900, 0, 31)) / 86400000);
     var i, temp = 0;
     for (i = 1900; i < 2101 && offset > 0; i++) {
         temp = lunarYearDays(i);
@@ -218,7 +268,6 @@ function solarToLunar(y, m, d) {
     var term = getSolarTerm(y, m, d);
     var nextTerm = getNextSolarTerm(y, m, d);
 
-    // Check lunar & solar festivals (including 除夕)
     var festival = "";
     if (!isLeap) {
         var lKey = lunarMonth + "-" + lunarDay;
@@ -260,9 +309,8 @@ function solarToLunar(y, m, d) {
 }
 
 function buildMonthGrid(y, m) {
-    // Monday-first 42-cell (or 35-cell) grid for crisp symmetry
     var firstDay = new Date(y, m - 1, 1);
-    var firstWd = (firstDay.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    var firstWd = (firstDay.getDay() + 6) % 7;
     var daysInMonth = new Date(y, m, 0).getDate();
     var totalCells = (firstWd + daysInMonth) > 35 ? 42 : 35;
 
@@ -276,20 +324,11 @@ function buildMonthGrid(y, m) {
     for (var i = 0; i < totalCells; i++) {
         var cy, cm, cd, inMonth;
         if (i < firstWd) {
-            cy = prevY;
-            cm = prevM;
-            cd = prevDays - firstWd + i + 1;
-            inMonth = false;
+            cy = prevY; cm = prevM; cd = prevDays - firstWd + i + 1; inMonth = false;
         } else if (i < firstWd + daysInMonth) {
-            cy = y;
-            cm = m;
-            cd = i - firstWd + 1;
-            inMonth = true;
+            cy = y; cm = m; cd = i - firstWd + 1; inMonth = true;
         } else {
-            cy = nextY;
-            cm = nextM;
-            cd = i - firstWd - daysInMonth + 1;
-            inMonth = false;
+            cy = nextY; cm = nextM; cd = i - firstWd - daysInMonth + 1; inMonth = false;
         }
         var info = solarToLunar(cy, cm, cd);
         info.inMonth = inMonth;

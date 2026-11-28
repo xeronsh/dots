@@ -28,7 +28,7 @@ for f in settings.json plugin_settings.json tokyonight.json; do
   fi
 done
 rm -rf dotfiles/dms/plugins/QQMusicIsland/*
-for f in plugin.json QQMusicIslandWidget.qml lunar.js; do
+for f in plugin.json QQMusicIslandWidget.qml lunar.js island-data.mjs; do
   [ -f "$HOME/.config/dms/plugins/QQMusicIsland/$f" ] && cp -a "$HOME/.config/dms/plugins/QQMusicIsland/$f" "dotfiles/dms/plugins/QQMusicIsland/$f"
 done
 
