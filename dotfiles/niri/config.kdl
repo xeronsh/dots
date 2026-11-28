@@ -271,9 +271,9 @@ window-rule {
     match app-id=r#"dev.duxlabs.shell$"#
     open-floating true
 }
-// AI web drawers (Chrome --app PWAs: Gemini, ChatGPT, Muse)
+// Web app floating drawers (Chrome --app PWAs: Gemini, ChatGPT, Muse, X, LINUX DO)
 window-rule {
-    match app-id=r#"^chrome-(gemini\.google\.com|chatgpt\.com|muse\.ai)__"#
+    match app-id=r#"^chrome-(gemini\.google\.com|chatgpt\.com|muse\.ai|x\.com|linux\.do)__"#
     open-floating true
     default-column-width { fixed 1080; }
     default-window-height { fixed 760; }

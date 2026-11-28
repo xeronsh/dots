@@ -21,22 +21,28 @@ binds {
     Mod+Alt+V hotkey-overlay-title="Clipboard: Wayland → X11 (legacy apps)" {
         spawn "sh" "-c" "wl-paste -n | env DISPLAY=:0 xsel -ib";
     }
-    Mod+Alt+X hotkey-overlay-title="Clipboard: X11 → Wayland (legacy apps)" {
+    Mod+Alt+Shift+V hotkey-overlay-title="Clipboard: X11 → Wayland (legacy apps)" {
         spawn "sh" "-c" "env DISPLAY=:0 xsel -ob | wl-copy";
     }
     Mod+I hotkey-overlay-title="Dynamic Island" {
         spawn "dms" "ipc" "call" "island" "toggle";
     }
 
-    // === AI Quick Drawers (unified conflict-free Mod+Alt+<initial> layer) ===
-    Mod+Alt+G hotkey-overlay-title="AI: Gemini" {
+    // === Quick Floating Drawers (unified conflict-free Mod+Alt+<initial> layer) ===
+    Mod+Alt+G hotkey-overlay-title="Web: Gemini" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-gemini\\.google\\.com__' scratch $HOME/.local/bin/google-chrome --app=https://gemini.google.com";
     }
-    Mod+Alt+C hotkey-overlay-title="AI: ChatGPT" {
+    Mod+Alt+C hotkey-overlay-title="Web: ChatGPT" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-chatgpt\\.com__' scratch $HOME/.local/bin/google-chrome --app=https://chatgpt.com";
     }
-    Mod+Alt+M hotkey-overlay-title="AI: Muse" {
+    Mod+Alt+M hotkey-overlay-title="Web: Muse" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-muse\\.ai__' scratch $HOME/.local/bin/google-chrome --app=https://muse.ai/";
+    }
+    Mod+Alt+X hotkey-overlay-title="Web: X (Twitter)" {
+        spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-x\\.com__' scratch $HOME/.local/bin/google-chrome --app=https://x.com";
+    }
+    Mod+Alt+L hotkey-overlay-title="Web: LINUX DO" {
+        spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^chrome-linux\\.do__' scratch $HOME/.local/bin/google-chrome --app=https://linux.do";
     }
     Mod+Alt+A hotkey-overlay-title="AI: agy CLI" {
         spawn "sh" "-c" "exec $HOME/.local/bin/niri-toggle-app '^ai-cli-agy$' scratch kitty --class=ai-cli-agy -e $HOME/.local/bin/agy";
@@ -96,9 +102,6 @@ binds {
 
     // === Security / session ===
     Mod+L hotkey-overlay-title="Lock Screen" {
-        spawn "dms" "ipc" "call" "lock" "lock";
-    }
-    Mod+Alt+L hotkey-overlay-title="Lock Screen" {
         spawn "dms" "ipc" "call" "lock" "lock";
     }
     Mod+Shift+E hotkey-overlay-title="Quit Niri" { quit; }

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LINUX DO
+Comment=LINUX DO community floating drawer
+Exec=$HOME/.local/bin/niri-toggle-app '^chrome-linux\.do__' scratch $HOME/.local/bin/google-chrome --app=https://linux.do
+Icon=google-chrome
+Terminal=false
+Categories=Network;Utility;
+Keywords=linuxdo;linux.do;forum;community;

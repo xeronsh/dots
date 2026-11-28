@@ -39,7 +39,7 @@ done
 # 4. Niri AI drawer toggle script & portable .desktop entries
 [ -f "$HOME/.local/bin/niri-toggle-app" ] && cp -a "$HOME/.local/bin/niri-toggle-app" dotfiles/local-bin/niri-toggle-app
 rm -rf dotfiles/applications/*
-for f in "$HOME/.local/share/applications"/ai-*.desktop; do
+for f in "$HOME/.local/share/applications"/ai-*.desktop "$HOME/.local/share/applications"/web-*.desktop; do
   [ -f "$f" ] || continue
   base="$(basename "$f")"
   sed "s|$HOME|\$HOME|g" "$f" > "dotfiles/applications/$base"

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=X (Twitter)
+Comment=X / Twitter floating drawer
+Exec=$HOME/.local/bin/niri-toggle-app '^chrome-x\.com__' scratch $HOME/.local/bin/google-chrome --app=https://x.com
+Icon=google-chrome
+Terminal=false
+Categories=Network;Utility;
+Keywords=x;twitter;推特;social;
