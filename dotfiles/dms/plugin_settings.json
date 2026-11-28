@@ -4,8 +4,8 @@
     "showClock": true,
     "showTicker": true,
     "tickerSymbols": [
-      "BTCUSDT",
-      "ETHUSDT"
+      "ETHUSDT",
+      "BTCUSDT"
     ],
     "showMusic": true,
     "showLyrics": true,

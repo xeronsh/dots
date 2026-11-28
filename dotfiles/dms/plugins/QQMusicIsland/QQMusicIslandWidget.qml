@@ -393,13 +393,8 @@ PluginComponent {
         || (useQqmSource && currentQqmTrack !== null)
         || (mpris !== null && (mpris.trackTitle || "").length > 0)
 
-    readonly property string barMode: {
-        if (alertActive) return "alert"
-        if (showMusic && isPlaying) return "music"
-        if (showTicker && tickerSymbols.length > 0) return "ticker"
-        return "idle"
-    }
-    readonly property bool musicBarVisible: barMode === "music"
+    readonly property bool musicBarVisible: !alertActive && showMusic && isPlaying
+    readonly property bool tickerBarVisible: !alertActive && showTicker && tickerSymbols.length > 0
 
     readonly property string trackTitle: {
         if (simActive && simTrackTitle.length > 0) return simTrackTitle
@@ -534,7 +529,7 @@ PluginComponent {
     property int tickerCycleIdx: 0
 
     readonly property int tickerVisibleCount: {
-        if (barMode !== "ticker" || tickerSymbols.length === 0) return 0
+        if (!tickerBarVisible || tickerSymbols.length === 0) return 0
         return Math.min(2, tickerSymbols.length)
     }
 
@@ -558,7 +553,7 @@ PluginComponent {
     Timer {
         interval: 5500
         repeat: true
-        running: root.surfaceLive && root.barMode === "ticker" && root.tickerSymbols.length > root.tickerVisibleCount && root.tickerVisibleCount > 0
+        running: root.surfaceLive && root.tickerBarVisible && root.tickerSymbols.length > root.tickerVisibleCount && root.tickerVisibleCount > 0
         onTriggered: root.tickerCycleIdx = (root.tickerCycleIdx + 1) % Math.max(1, root.tickerSymbols.length)
     }
 
@@ -1182,27 +1177,30 @@ PluginComponent {
     }
 
     // ==================== TRUE iOS / macOS DYNAMIC ISLAND BAR PILL ====================
-    // Layout order:
-    // - Playing Music:  [ Music + Lyrics (LEFTMOST) ]  |  [ Clock ]
-    // - Preempt Alert:  [ Notification / Market Alert (LEFTMOST) ]  |  [ Clock ]
-    // - Idle Baseline:  [ Clock ]  |  [ Minimal Live WS Price Ticker (full precision) ]
+    // - Preempt Alert:   [ Notification / Market Alert (LEFTMOST) ] | [ Clock ]
+    // - Playing Music:   [ Music + Lyrics (LEFTMOST) ] | [ Clock ] | [ Live WS Ticker (tight spacing) ]
+    // - Idle Baseline:   [ Clock ] | [ Live WS Ticker (tight spacing) ]
     horizontalBarPill: Component {
         Item {
             id: pillFrame
 
-            readonly property bool showAlertSlot: root.barMode === "alert"
-            readonly property bool showMusicSlot: root.barMode === "music"
-            readonly property bool showTickerSlot: root.barMode === "ticker"
+            readonly property bool showAlertSlot: root.alertActive
+            readonly property bool showMusicSlot: root.musicBarVisible
+            readonly property bool showTickerSlot: root.tickerBarVisible
             readonly property bool anyActive: root.showClock || showAlertSlot || showMusicSlot || showTickerSlot
 
-            readonly property int clockSlotW: root.showClock ? 110 : 0
+            readonly property int clockSlotW: root.showClock ? 108 : 0
             readonly property int alertSlotW: showAlertSlot ? 276 : 0
-            readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 240 : 218) : 0
-            readonly property int tickerSlotW: showTickerSlot ? (root.barTickerPairs.length * 124) : 0
-            readonly property int sepW: (root.showClock && (showAlertSlot || showMusicSlot || showTickerSlot)) ? 14 : 0
+            readonly property int musicSlotW: showMusicSlot ? (root.showVisualizer ? 222 : 200) : 0
+            // Compact fixed width for 1 or 2 coins so prices never truncate and gap stays tight (10px)
+            readonly property int tickerSlotW: showTickerSlot
+                ? (root.barTickerPairs.length >= 2 ? 204 : 100)
+                : 0
+            readonly property int sepLeftW: ((showAlertSlot || showMusicSlot) && (root.showClock || showTickerSlot)) ? 12 : 0
+            readonly property int sepRightW: (root.showClock && showTickerSlot) ? 12 : 0
             readonly property int fallbackW: anyActive ? 0 : 40
 
-            implicitWidth: Math.max(48, clockSlotW + sepW + alertSlotW + musicSlotW + tickerSlotW + fallbackW + 12)
+            implicitWidth: Math.max(48, clockSlotW + sepLeftW + sepRightW + alertSlotW + musicSlotW + tickerSlotW + fallbackW + 10)
             implicitHeight: Math.max(22, root.widgetThickness - 6)
             clip: true
 
@@ -1280,13 +1278,13 @@ PluginComponent {
                 // LEFTMOST (PRIORITY 2): Active Music + Live Lyrics (ONLY while playing!)
                 Item {
                     visible: pillFrame.showMusicSlot
-                    width: visible ? (root.showVisualizer ? 240 : 218) : 0
+                    width: visible ? (root.showVisualizer ? 222 : 200) : 0
                     height: 22
 
                     Row {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
-                        spacing: 7
+                        spacing: 6
 
                         Rectangle {
                             width: 20
@@ -1318,7 +1316,7 @@ PluginComponent {
 
                         Item {
                             id: lyricViewport
-                            width: 190
+                            width: 174
                             height: 20
                             anchors.verticalCenter: parent.verticalCenter
                             clip: true
@@ -1395,10 +1393,10 @@ PluginComponent {
                     }
                 }
 
-                // Separator between Left (Alert/Music) and Clock
+                // Separator 1: Left (Alert / Music) | Middle (Clock / Ticker)
                 Item {
-                    visible: root.showClock && (pillFrame.showAlertSlot || pillFrame.showMusicSlot)
-                    width: visible ? 14 : 0
+                    visible: pillFrame.sepLeftW > 0
+                    width: visible ? 12 : 0
                     height: 22
                     Rectangle {
                         anchors.centerIn: parent
@@ -1408,15 +1406,15 @@ PluginComponent {
                     }
                 }
 
-                // Clock + Date (Fixed 110px)
+                // Clock + Date (Fixed 108px)
                 Item {
                     visible: root.showClock
-                    width: visible ? 110 : 0
+                    width: visible ? 108 : 0
                     height: 22
 
                     Row {
                         anchors.centerIn: parent
-                        spacing: 6
+                        spacing: 5
 
                         StyledText {
                             anchors.verticalCenter: parent.verticalCenter
@@ -1435,10 +1433,10 @@ PluginComponent {
                     }
                 }
 
-                // Separator between Clock and Idle Ticker
+                // Separator 2: Clock | Ticker
                 Item {
-                    visible: root.showClock && pillFrame.showTickerSlot
-                    width: visible ? 14 : 0
+                    visible: pillFrame.sepRightW > 0
+                    width: visible ? 12 : 0
                     height: 22
                     Rectangle {
                         anchors.centerIn: parent
@@ -1448,24 +1446,24 @@ PluginComponent {
                     }
                 }
 
-                // PRIORITY 3: Minimal Live WebSocket Price Ticker (Generous 124px per pair — ZERO truncation!)
-                Row {
+                // ALWAYS-ON MINIMAL WS TICKER (Tight 10px coin gap inside fixed-width box, visible even while music plays!)
+                Item {
                     visible: pillFrame.showTickerSlot
+                    width: visible ? pillFrame.tickerSlotW : 0
                     height: 22
-                    spacing: 0
+                    clip: true
 
-                    Repeater {
-                        model: root.barTickerPairs
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 10
 
-                        Item {
-                            required property var modelData
-                            required property int index
-                            width: 124
-                            height: 22
+                        Repeater {
+                            model: root.barTickerPairs
 
                             Row {
-                                anchors.centerIn: parent
-                                spacing: 5
+                                required property var modelData
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: 4
 
                                 StyledText {
                                     anchors.verticalCenter: parent.verticalCenter
