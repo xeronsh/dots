@@ -1275,7 +1275,7 @@ PluginComponent {
                     }
                 }
 
-                // LEFTMOST (PRIORITY 2): Active Music + Live Lyrics (ONLY while playing!)
+                // LEFTMOST (PRIORITY 2): Active Music + Live Lyrics (Waveform leftmost -> Cover -> Lyrics)
                 Item {
                     visible: pillFrame.showMusicSlot
                     width: visible ? (root.showVisualizer ? 222 : 200) : 0
@@ -1285,6 +1285,30 @@ PluginComponent {
                         anchors.verticalCenter: parent.verticalCenter
                         anchors.left: parent.left
                         spacing: 6
+
+                        Item {
+                            visible: root.showVisualizer
+                            width: visible ? 14 : 0
+                            height: 20
+                            anchors.verticalCenter: parent.verticalCenter
+
+                            Row {
+                                anchors.centerIn: parent
+                                spacing: 2.5
+
+                                Repeater {
+                                    model: 3
+                                    Rectangle {
+                                        required property int index
+                                        width: 2.2
+                                        radius: 1.1
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        color: Theme.primary
+                                        height: 4 + 8 * (0.5 + 0.5 * Math.sin(root.wavePhase * (1.0 + index * 0.35) + index * 1.9))
+                                    }
+                                }
+                            }
+                        }
 
                         Rectangle {
                             width: 20
@@ -1362,30 +1386,6 @@ PluginComponent {
                                     x = 0
                                     if (root.surfaceLive && pillFrame.showMusicSlot && lyricViewport.overflowPx > 4) {
                                         marqueeAnim.restart()
-                                    }
-                                }
-                            }
-                        }
-
-                        Item {
-                            visible: root.showVisualizer
-                            width: visible ? 14 : 0
-                            height: 20
-                            anchors.verticalCenter: parent.verticalCenter
-
-                            Row {
-                                anchors.centerIn: parent
-                                spacing: 2.5
-
-                                Repeater {
-                                    model: 3
-                                    Rectangle {
-                                        required property int index
-                                        width: 2.2
-                                        radius: 1.1
-                                        anchors.verticalCenter: parent.verticalCenter
-                                        color: Theme.primary
-                                        height: 4 + 8 * (0.5 + 0.5 * Math.sin(root.wavePhase * (1.0 + index * 0.35) + index * 1.9))
                                     }
                                 }
                             }
