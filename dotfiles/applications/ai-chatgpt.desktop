@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=ChatGPT
+Comment=ChatGPT floating drawer
+Exec=$HOME/.local/bin/niri-toggle-app '^chrome-chatgpt\.com__' scratch $HOME/.local/bin/google-chrome --app=https://chatgpt.com
+Icon=google-chrome
+Terminal=false
+Categories=Network;Utility;
+Keywords=ai;chatgpt;openai;gpt;

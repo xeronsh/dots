@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pi CLI
+Comment=Pi Coding Agent floating terminal
+Exec=$HOME/.local/bin/niri-toggle-app '^ai-cli-pi$' scratch kitty --class=ai-cli-pi -e $HOME/.local/bin/pi
+Icon=kitty
+Terminal=false
+Categories=Development;Utility;
+Keywords=ai;pi;coding;cli;agent;

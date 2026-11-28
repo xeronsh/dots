@@ -115,13 +115,34 @@
       },
       "parent": []
     },
+    "qqm": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795880004,
+        "narHash": "sha256-lRpo8W8Cr5kcB5EUsQQiY7223BRV8IZ3QLKiYnVaPKc=",
+        "owner": "xeronsh",
+        "repo": "QQMusicApi-rs",
+        "rev": "8ae0b804f578bf5ec1f86cd339c1f94fe04ba751",
+        "type": "github"
+      },
+      "original": {
+        "owner": "xeronsh",
+        "repo": "QQMusicApi-rs",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "dux-shell": "dux-shell",
         "home-manager": "home-manager",
         "nixpkgs": "nixpkgs",
         "nixpkgs-chat": "nixpkgs-chat",
-        "private": "private"
+        "private": "private",
+        "qqm": "qqm"
       }
     }
   },

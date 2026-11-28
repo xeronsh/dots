@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Gemini
+Comment=Google Gemini floating drawer
+Exec=$HOME/.local/bin/niri-toggle-app '^chrome-gemini\.google\.com__' scratch $HOME/.local/bin/google-chrome --app=https://gemini.google.com
+Icon=google-chrome
+Terminal=false
+Categories=Network;Utility;
+Keywords=ai;gemini;google;chat;

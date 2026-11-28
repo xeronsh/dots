@@ -1,0 +1,14 @@
+{
+    "id": "qqMusicIsland",
+    "name": "Dynamic Island",
+    "description": "Minimal unified Dynamic Island: clock, fixed-width music & live lyrics, emoji-free Kairos market pulse, Chinese perpetual calendar, and module toggles",
+    "version": "3.0.0",
+    "author": "xeron",
+    "type": "widget",
+    "component": "./QQMusicIslandWidget.qml",
+    "icon": "music_note",
+    "permissions": [
+        "settings_read",
+        "settings_write"
+    ]
+}

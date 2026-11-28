@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Agy CLI
+Comment=Antigravity CLI floating terminal
+Exec=$HOME/.local/bin/niri-toggle-app '^ai-cli-agy$' scratch kitty --class=ai-cli-agy -e $HOME/.local/bin/agy
+Icon=kitty
+Terminal=false
+Categories=Development;Utility;
+Keywords=ai;agy;antigravity;cli;agent;

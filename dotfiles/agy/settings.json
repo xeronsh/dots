@@ -1,0 +1,13 @@
+{
+  "agentMode": "",
+  "artifactReviewPolicy": "always-proceed",
+  "model": "Gemini 4 Neon (High)",
+  "runningLightSpeed": "off",
+  "statusLine": {
+    "type": "command",
+    "command": "~/.gemini/antigravity-cli/statusline.sh",
+    "enabled": true
+  },
+  "toolPermission": "always-proceed",
+  "trustedWorkspaces": []
+}

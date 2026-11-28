@@ -20,11 +20,17 @@
     inputs.nixpkgs.follows = "nixpkgs";
   };
 
+  # Headless QQ Music playback & synced lyrics CLI engine (zero TUI)
+  inputs.qqm = {
+    url = "github:xeronsh/QQMusicApi-rs";
+    inputs.nixpkgs.follows = "nixpkgs";
+  };
+
   # Public-safe stub by default; override on real host with:
   #   --override-input private path:/etc/nixos-private
   inputs.private.url = "path:./private-example";
 
-  outputs = { self, nixpkgs, nixpkgs-chat, dux-shell, home-manager, private }: let
+  outputs = { self, nixpkgs, nixpkgs-chat, dux-shell, home-manager, qqm, private }: let
     system = "x86_64-linux";
     pkgs = nixpkgs.legacyPackages.${system};
     privateCfg = private.data;
@@ -53,7 +59,10 @@
         # 用 overlay 直接替换包，modules/nixos/desktop.nix 与 modules/home 里的 ${pkgs.dms-shell} 无需改动。
         {
           nixpkgs.overlays = [
-            (final: prev: { dms-shell = dux-shell.lib.mkDmsShell prev; })
+            (final: prev: {
+              dms-shell = dux-shell.lib.mkDmsShell prev;
+              qqm = qqm.packages.${system}.default;
+            })
           ];
         }
         ./hosts/thinkpad

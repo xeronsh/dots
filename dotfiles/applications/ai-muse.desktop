@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Muse
+Comment=Muse AI floating drawer
+Exec=$HOME/.local/bin/niri-toggle-app '^chrome-muse\.ai__' scratch $HOME/.local/bin/google-chrome --app=https://muse.ai/
+Icon=google-chrome
+Terminal=false
+Categories=Network;Utility;
+Keywords=ai;muse;

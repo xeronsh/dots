@@ -172,11 +172,13 @@
     wf-recorder
     wl-screenrec
     obs-studio
+    ffmpeg
     mpv
     brightnessctl
     playerctl
-    # 音乐（腾讯官方 Linux 客户端，登录即用会员）
+    # 音乐（腾讯官方 Linux 客户端 + 无头同步歌词引擎 qqm）
     (import ../pkgs/qqmusic.nix { inherit pkgs; })
+    qqm
     # 编辑器
     vscode
     (import ../pkgs/winc.nix { inherit pkgs; })

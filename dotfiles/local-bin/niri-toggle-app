@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Toggle/Focus-or-Spawn helper for Niri Wayland floating drawers & desktop apps.
+# Usage: niri-toggle-app <app-id-regex> <scratch|focus> <command...>
+set -euo pipefail
+
+REGEX="${1:?missing app-id regex}"
+MODE="${2:?missing mode (scratch|focus)}"
+shift 2
+
+INFO="$(node -e '
+const { execSync } = require("child_process");
+const re = new RegExp(process.argv[1]);
+const wins = JSON.parse(execSync("niri msg -j windows", { encoding: "utf8" }));
+const wss  = JSON.parse(execSync("niri msg -j workspaces", { encoding: "utf8" }));
+const activeWs = wss.find(w => w.is_focused) || wss.find(w => w.is_active) || { id: 0, idx: 1 };
+const match = wins.find(w => re.test(w.app_id || ""));
+if (!match) {
+  console.log("NONE");
+} else {
+  console.log([match.id, match.is_focused ? "1" : "0", match.workspace_id || 0, activeWs.id, activeWs.idx].join(" "));
+}
+' "$REGEX")"
+
+if [ "$INFO" = "NONE" ]; then
+  nohup "$@" >/dev/null 2>&1 &
+  exit 0
+fi
+
+read -r WIN_ID IS_FOCUSED WIN_WS ACTIVE_WS_ID ACTIVE_WS_IDX <<< "$INFO"
+
+if [ "$IS_FOCUSED" = "1" ]; then
+  if [ "$MODE" = "scratch" ]; then
+    # Tuck floating drawer away onto workspace 9 without closing session
+    niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false 9
+  else
+    niri msg action focus-window-previous
+  fi
+else
+  if [ "$MODE" = "scratch" ] && [ "$WIN_WS" != "$ACTIVE_WS_ID" ]; then
+    niri msg action move-window-to-workspace --window-id "$WIN_ID" --focus false "$ACTIVE_WS_IDX"
+  fi
+  niri msg action focus-window --id "$WIN_ID"
+fi

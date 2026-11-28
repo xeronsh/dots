@@ -1,0 +1,30 @@
+{
+  "qqMusicIsland": {
+    "enabled": true,
+    "showClock": true,
+    "showMusic": true,
+    "showLyrics": true,
+    "showVisualizer": true,
+    "showKairos": true,
+    "kairosAlertNotify": true
+  },
+  "qqLyricsBar": {
+    "enabled": true,
+    "statePath": "$HOME/.local/state/DankMaterialShell/qqmusic-lyrics.json",
+    "refreshInterval": 700,
+    "compactWhenIdle": true,
+    "showControls": true,
+    "showIcon": true,
+    "visualizerEnabled": true,
+    "textSize": 14,
+    "maxTextWidth": 360,
+    "syncOffset": "0"
+  },
+  "cryptoTickerBar": {
+    "enabled": false,
+    "statePath": "$HOME/.local/state/DankMaterialShell/crypto-ticker.json",
+    "selectedSymbols": "BTCUSDT,ETHUSDT",
+    "maxItems": 3,
+    "textSize": 13
+  }
+}

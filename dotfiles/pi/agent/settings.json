@@ -1,0 +1,64 @@
+{
+  "lastChangelogVersion": "1.7.0",
+  "theme": "catppuccin",
+  "defaultThinkingLevel": "high",
+  "modelThinkingLevels": {
+    "magpie/mistral/deepseek-v4-1-flash-1017": "high",
+    "magpie/workbuddy/deepseek-v4.1-flash": "high",
+    "openai-codex/gpt-6.2-sol": "medium"
+  },
+  "enabledModels": [
+    "magpie/mistral/deepseek-v4-1-flash-1017",
+    "magpie/workbuddy/deepseek-v4.1-flash"
+  ],
+  "defaultProvider": "magpie",
+  "defaultModel": "mistral/deepseek-v4-1-flash-1017",
+  "packages": [
+    "git:github.com/xeronsh/pi-native-kit"
+  ],
+  "quietStartup": true,
+  "defaultTools": [
+    "+codemode",
+    "+grep",
+    "+find",
+    "+ls"
+  ],
+  "terminal": {
+    "showTerminalProgress": false
+  },
+  "npmCommand": [
+    "npm"
+  ],
+  "hideThinkingBlock": false,
+  "defaultProjectTrust": "ask",
+  "editorPaddingX": 0,
+  "codemode": {
+    "mode": "only",
+    "inlineBudget": 6000
+  },
+  "cacheWarming": "idle",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 80000,
+    "modelOverrides": {
+      "google-ai-plan/gemini-4-neon": {
+        "reserveTokens": 548576
+      },
+      "google-ai-plan/gemini-4-carbon": {
+        "reserveTokens": 548576
+      },
+      "google-ai-plan/gemini-4-hydrogen": {
+        "reserveTokens": 548576
+      },
+      "google-ai-plan/gemini-3.5-flash-lite": {
+        "reserveTokens": 548576
+      },
+      "magpie/mistral/deepseek-v4-1-flash-1017": {
+        "reserveTokens": 548576
+      },
+      "magpie/workbuddy/deepseek-v4.1-flash": {
+        "reserveTokens": 500000
+      }
+    }
+  }
+}

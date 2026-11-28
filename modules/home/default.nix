@@ -48,11 +48,19 @@ in
   home.sessionPath = [
     "${config.home.homeDirectory}/.local/bin"
     "${config.home.homeDirectory}/.npm-global/bin"
+    "${config.home.homeDirectory}/Android/Sdk/platform-tools"
+    "${config.home.homeDirectory}/Android/Sdk/emulator"
+    "${config.home.homeDirectory}/Android/Sdk/cmdline-tools/latest/bin"
   ];
   home.sessionVariables = {
     EDITOR = "vim";
     QT_IM_MODULE = "fcitx";
     XMODIFIERS = "@im=fcitx";
+    ANDROID_HOME = "${config.home.homeDirectory}/Android/Sdk";
+    ANDROID_SDK_ROOT = "${config.home.homeDirectory}/Android/Sdk";
+    T3CODE_TELEMETRY_ENABLED = "false";
+    T3CODE_OTEL_SDK_DISABLED = "true";
+    T3CODE_POSTHOG_HOST = "http://127.0.0.1:9";
   };
   programs.fish = {
     enable = true;
