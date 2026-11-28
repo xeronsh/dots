@@ -265,8 +265,10 @@ PluginComponent {
             const text = [app, msgPart].filter(Boolean).join(" · ")
             if (!text) continue
             const urg = w.urgency
-            const isCrit = (typeof NotificationUrgency !== "undefined" && urg === NotificationUrgency.Critical)
-            const kind = isCrit ? "down" : "notif"
+            const isCrit = (urg === 2 || String(urg).toLowerCase().indexOf("critical") >= 0)
+            const kind = isCrit
+                ? (text.indexOf("上冲") >= 0 ? "up" : "down")
+                : (text.indexOf("上冲") >= 0 ? "up" : (text.indexOf("下杀") >= 0 ? "down" : "notif"))
             root.triggerPreemptAlert(kind, text, body, isCrit ? 12000 : 7500, false, app === "行情" ? "market" : "system")
         }
         // Keep seen map bounded
