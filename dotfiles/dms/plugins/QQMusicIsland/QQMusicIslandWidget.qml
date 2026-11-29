@@ -1196,14 +1196,24 @@ PluginComponent {
     function playFromList(tracks, index) {
         if (!tracks || index < 0 || index >= tracks.length) return
         simActive = false
-        currentQqmTrack = tracks[index]
+        // Keep payload well under Linux MAX_ARG_STRLEN (128KB) while passing raw UTF-8 directly (no Qt.btoa double-encoding!)
+        let sendTracks = tracks
+        let sendIdx = index
+        let payload = JSON.stringify({ tracks: sendTracks, index: sendIdx })
+        if (payload.length > 90000) {
+            const half = 40
+            const start = Math.max(0, Math.min(tracks.length - 80, index - half))
+            sendTracks = tracks.slice(start, start + 80)
+            sendIdx = index - start
+            payload = JSON.stringify({ tracks: sendTracks, index: sendIdx })
+        }
+        currentQqmTrack = sendTracks[sendIdx]
         qqmPlaying = true
         statusMsg = ""
+        mprisLyricLookupProc.running = false
         if (currentQqmTrack.mid) loadLyricsForMid(currentQqmTrack.mid)
-        const payload = JSON.stringify({ tracks: tracks, index: index })
-        const b64 = Qt.btoa(unescape(encodeURIComponent(payload)))
         playProc.running = false
-        playProc.command = ["sh", "-c", "printf '%s' \"$1\" | base64 -d | qqm ctl play-json", "_", b64]
+        playProc.command = ["sh", "-c", "printf '%s' \"$1\" | qqm ctl play-json", "_", payload]
         playProc.running = true
     }
 
@@ -1394,6 +1404,7 @@ PluginComponent {
         command: ["true"]
         stdout: StdioCollector {
             onStreamFinished: {
+                if (root.useQqmSource || root.qqmPlaying) return
                 try {
                     const arr = JSON.parse(text)
                     if (Array.isArray(arr) && arr.length > 0 && arr[0].mid) {
