@@ -838,7 +838,9 @@ PluginComponent {
     }
 
     onTrackTitleChanged: {
-        if (simActive || useQqmSource || !mpris || !trackTitle) return
+        if (simActive || useQqmSource || qqmPlaying || !mpris || !trackTitle) return
+        const mId = String((mpris.identity || "") + " " + (mpris.dbusName || "")).toLowerCase()
+        if (mId.indexOf("qqmusic") >= 0) return
         const key = trackTitle + "|" + trackArtist
         if (key === lastMprisLyricKey) return
         lastMprisLyricKey = key
@@ -1099,6 +1101,7 @@ PluginComponent {
 
     property bool _destroying: false
     Component.onCompleted: {
+        statusProc.running = true
         Qt.callLater(refreshAccount)
         Qt.callLater(pushWorkerConfig)
         Qt.callLater(applyNotificationRouting)
